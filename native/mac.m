@@ -8,14 +8,20 @@
 #import <CoreAudio/CoreAudio.h>
 #import <IOKit/IOKitLib.h>
 #import <QuartzCore/QuartzCore.h>
+#include <fcntl.h>
 #include <math.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #include "native.h"
 #include "transcribe.h"
 
 enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 8, MAX_RATE = 192000 };
-static const size_t SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
+static const size_t SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024;
+static const size_t SNAPSHOT_FLAVOR_MAX_BYTES = 16 * 1024 * 1024;
+static const off_t LOG_ROTATE_BYTES = 2 * 1024 * 1024;
 
 static NSString *str(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
@@ -34,21 +40,82 @@ void post(uint32_t kind, uint64_t ident) {
 uint64_t mac_date(void) { return (uint64_t)NSDate.date.timeIntervalSince1970; }
 uint64_t mac_now(void) { return (uint64_t)(CACurrentMediaTime() * 1000); }
 
-// ---- log and history, in files only the user can read ----
-static void append(NSString *path, NSString *line) {
-    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES
-                                             attributes:@{NSFilePosixPermissions : @0700} error:nil];
-    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0600);
-    if (fd < 0) return;
-    NSData *d = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-    write(fd, d.bytes, d.length);
-    close(fd);
+// ---- log and history, written off the main thread in files only the user can read ----
+static dispatch_queue_t io_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("aius.io", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+    });
+    return q;
 }
+static int log_fd = -1;
+static off_t log_size = 0;
+
+static void ensure_dir(NSString *dir) {
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES
+                                             attributes:@{NSFilePosixPermissions : @0700} error:nil];
+}
+
+static void write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n <= 0) break;
+        p += n;
+        len -= (size_t)n;
+    }
+}
+
+static NSString *log_file_path(void) {
+    static NSString *p;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ p = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Aius/aius.log"]; });
+    return p;
+}
+
+static void log_write_sync(NSData *d) {
+    NSString *path = log_file_path();
+    if (log_fd >= 0 && log_size >= LOG_ROTATE_BYTES) {
+        close(log_fd);
+        log_fd = -1;
+        log_size = 0;
+        NSString *bak = [path stringByAppendingString:@".1"];
+        rename(path.fileSystemRepresentation, bak.fileSystemRepresentation);
+    }
+    if (log_fd < 0) {
+        ensure_dir(path.stringByDeletingLastPathComponent);
+        log_fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (log_fd < 0) return;
+        struct stat st;
+        log_size = fstat(log_fd, &st) == 0 ? st.st_size : 0;
+    }
+    write_all(log_fd, d.bytes, d.length);
+    log_size += (off_t)d.length;
+}
+
+static void io_flush(void) {
+    dispatch_sync(io_queue(), ^{
+        if (log_fd >= 0) { close(log_fd); log_fd = -1; }
+    });
+}
+
 void note(NSString *line) {
-    NSDateFormatter *f = [NSDateFormatter new];
-    f.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
-    append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Aius/aius.log"],
-           [NSString stringWithFormat:@"%@ %@", [f stringFromDate:NSDate.date], line]);
+    if (!line) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    struct tm tm;
+    localtime_r(&ts.tv_sec, &tm);
+    char prefix[32];
+    int pn = snprintf(prefix, sizeof(prefix), "%04d-%02d-%02d %02d:%02d:%02d.%03ld ",
+                      tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, ts.tv_nsec / 1000000L);
+    NSData *msg = [line dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *buf = [NSMutableData dataWithCapacity:(size_t)pn + msg.length + 1];
+    [buf appendBytes:prefix length:(size_t)pn];
+    if (msg.length) [buf appendData:msg];
+    const char nl = '\n';
+    [buf appendBytes:&nl length:1];
+    dispatch_async(io_queue(), ^{ log_write_sync(buf); });
 }
 void mac_log(const uint8_t *p, size_t n) { note(str(p, n)); }
 
@@ -76,69 +143,78 @@ void mac_active(bool on) {
     }
 }
 
-static bool in_secure_field(void) {
-    if (IsSecureEventInputEnabled()) return true;
-    if (!AXIsProcessTrusted()) return false;
-    AXUIElementRef sys = AXUIElementCreateSystemWide();
-    AXUIElementSetMessagingTimeout(sys, 0.05f);
-    CFTypeRef focused = NULL;
-    bool secure = false;
-    if (AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused) == kAXErrorSuccess && focused) {
-        AXUIElementRef el = (AXUIElementRef)focused;
-        AXUIElementSetMessagingTimeout(el, 0.05f);
-        CFTypeRef subrole = NULL;
-        if (AXUIElementCopyAttributeValue(el, kAXSubroleAttribute, &subrole) == kAXErrorSuccess && subrole) {
-            if (CFGetTypeID(subrole) == CFStringGetTypeID() && CFEqual(subrole, kAXSecureTextFieldSubrole)) secure = true;
-            CFRelease(subrole);
+static NSString *last_dictation;
+static uint64_t last_dictation_ver;
+static NSString *read_last_history_line(const char *path, off_t size) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return nil;
+    size_t windows[2] = {4096, 65536};
+    NSString *result = nil;
+    for (int w = 0; w < 2 && !result; w++) {
+        size_t len = (size_t)MIN((off_t)windows[w], size);
+        if (len == 0) break;
+        char *buf = malloc(len);
+        if (!buf) break;
+        off_t off = size - (off_t)len;
+        ssize_t rd = pread(fd, buf, len, off);
+        if (rd > 0) {
+            const char *p = buf, *end = buf + rd;
+            while (end > p && (end[-1] == '\n' || end[-1] == '\r')) end--;
+            const char *start = end;
+            while (start > p && start[-1] != '\n') start--;
+            // Retry with the larger window if the last line was truncated at the start of the slice.
+            if (start == p && off > 0 && w == 0) { free(buf); continue; }
+            if (end > start) {
+                NSDictionary *one = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)start length:(NSUInteger)(end - start) freeWhenDone:NO] options:0 error:nil];
+                if ([one isKindOfClass:NSDictionary.class] && [one[@"clean"] isKindOfClass:NSString.class]) {
+                    result = [one[@"clean"] copy];
+                }
+            }
         }
-        CFRelease(focused);
+        free(buf);
+        break;
     }
-    CFRelease(sys);
-    return secure;
+    close(fd);
+    return result;
 }
 
-static NSString *last_dictation;
-static NSDictionary *last_dictation_meta;
 static NSString *latest_dictation_text(void) {
+    io_flush();
     NSString *path = data_path(@"history.jsonl");
-    NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-    if (!a) {
+    struct stat st;
+    if (stat(path.fileSystemRepresentation, &st) != 0 || st.st_size <= 0) {
         last_dictation = nil;
-        last_dictation_meta = nil;
+        last_dictation_ver = 0;
         return nil;
     }
-    NSDictionary *meta = @{@"date" : a.fileModificationDate ?: NSDate.distantPast, @"size" : @(a.fileSize)};
-    if (last_dictation && [meta isEqual:last_dictation_meta]) return last_dictation;
-    last_dictation = nil;
-    last_dictation_meta = meta;
-    NSData *d = [NSData dataWithContentsOfFile:path];
-    if (!d.length) return nil;
-    const char *p = d.bytes, *end = p + d.length;
-    while (end > p && (end[-1] == '\n' || end[-1] == '\r')) end--;
-    const char *start = end;
-    while (start > p && start[-1] != '\n') start--;
-    if (end <= start) return nil;
-    NSDictionary *one = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)start length:(NSUInteger)(end - start) freeWhenDone:NO] options:0 error:nil];
-    if ([one isKindOfClass:NSDictionary.class] && [one[@"clean"] isKindOfClass:NSString.class]) {
-        last_dictation = [one[@"clean"] copy];
-        return last_dictation;
-    }
-    return nil;
+    uint64_t ver = ((uint64_t)st.st_mtimespec.tv_sec * 1000003ULL) ^ ((uint64_t)st.st_mtimespec.tv_nsec * 31ULL) ^ ((uint64_t)st.st_size << 32);
+    if (!ver) ver = 1;
+    if (last_dictation && ver == last_dictation_ver) return last_dictation;
+    last_dictation = read_last_history_line(path.fileSystemRepresentation, st.st_size);
+    last_dictation_ver = ver;
+    return last_dictation;
 }
 
 void mac_history(const uint8_t *p, size_t n) {
-    if (in_secure_field()) {
+    if (caret_last_secure()) {
         note(@"history skipped in secure field");
         return;
     }
     NSString *line = str(p, n);
-    append(data_path(@"history.jsonl"), line);
     NSDictionary *one = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
     if ([one isKindOfClass:NSDictionary.class] && [one[@"clean"] isKindOfClass:NSString.class]) {
         last_dictation = [one[@"clean"] copy];
-        NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:data_path(@"history.jsonl") error:nil];
-        last_dictation_meta = a ? @{@"date" : a.fileModificationDate ?: NSDate.distantPast, @"size" : @(a.fileSize)} : nil;
+        last_dictation_ver = 0;
     }
+    NSData *payload = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *path = data_path(@"history.jsonl");
+    dispatch_async(io_queue(), ^{
+        ensure_dir(path.stringByDeletingLastPathComponent);
+        int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        write_all(fd, payload.bytes, payload.length);
+        close(fd);
+    });
 }
 
 // ---- microphone: transport-aware capture with Bluetooth HFP shield and multi-channel downmix ----
@@ -302,13 +378,17 @@ static AVAudioSinkNode *make_sink(uint64_t cap) {
         uint64_t w = atomic_load_explicit(&written, memory_order_relaxed);
         if (w + n <= cap && in->mNumberBuffers > 0) {
             float *dst = samples + w;
+            bool copied = false;
             if (in->mNumberBuffers == 1) {
                 UInt32 ch = in->mBuffers[0].mNumberChannels;
                 const float *src = (const float *)in->mBuffers[0].mData;
                 if (!src) return noErr;
                 if (ch <= 1) {
-                    memcpy(dst, src, n * sizeof(float));
-                } else {
+                    if (in->mBuffers[0].mDataByteSize >= n * sizeof(float)) {
+                        memcpy(dst, src, n * sizeof(float));
+                        copied = true;
+                    }
+                } else if (in->mBuffers[0].mDataByteSize >= n * ch * sizeof(float)) {
                     UInt32 cur = atomic_load_explicit(&active_channel, memory_order_relaxed);
                     if (cur >= ch) cur = 0;
                     float cur_e = 0, best_e = -1.0f;
@@ -325,6 +405,7 @@ static AVAudioSinkNode *make_sink(uint64_t cap) {
                         atomic_store_explicit(&active_channel, cur, memory_order_relaxed);
                     }
                     for (AVAudioFrameCount i = 0; i < n; i++) dst[i] = src[i * ch + cur];
+                    copied = true;
                 }
             } else {
                 UInt32 nb = in->mNumberBuffers;
@@ -345,9 +426,12 @@ static AVAudioSinkNode *make_sink(uint64_t cap) {
                     atomic_store_explicit(&active_channel, cur, memory_order_relaxed);
                 }
                 const float *chosen = (const float *)in->mBuffers[cur].mData;
-                if (chosen && in->mBuffers[cur].mDataByteSize >= n * sizeof(float)) memcpy(dst, chosen, n * sizeof(float));
+                if (chosen && in->mBuffers[cur].mDataByteSize >= n * sizeof(float)) {
+                    memcpy(dst, chosen, n * sizeof(float));
+                    copied = true;
+                }
             }
-            atomic_store_explicit(&written, w + n, memory_order_release);
+            if (copied) atomic_store_explicit(&written, w + n, memory_order_release);
         }
         return noErr;
     }];
@@ -371,7 +455,7 @@ static bool mic_open(bool keep_rate) {
             bound = wanted;
         }
     }
-    AVAudioFormat *hw = [engine.inputNode outputFormatForBus:0];
+    AVAudioFormat *hw = [engine.inputNode inputFormatForBus:0];
     if (hw.sampleRate < 8000 || hw.sampleRate > MAX_RATE || hw.channelCount == 0) { mic_close(); return false; }
     if (keep_rate && fabs(hw.sampleRate - prev_rate) > 1.0) { mic_close(); return false; }
     rate = hw.sampleRate;
@@ -397,24 +481,31 @@ static bool mic_open(bool keep_rate) {
                                                                     object:watched
                                                                      queue:NSOperationQueue.mainQueue
                                                                 usingBlock:^(NSNotification *n) {
-        if (watched != engine) return;
-        note(@"audio configuration changed");
-        if (!mic_active) {
-            mic_close();
-            return;
-        }
-        // Recover once seamlessly if the new route keeps the same sample rate; otherwise finish with captured speech.
-        if (cfg_reopens++ > 0 || !mic_open(true)) {
-            mic_close();
-            note(@"audio route changed mid-dictation, finishing captured audio");
-            post(EV_FINISH, 0);
-        }
+        // Defer stop/teardown out of the notification turn to avoid AVAudioIOUnit::IOUnitPropertyListener crashes.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (watched != engine) return;
+            note(@"audio configuration changed");
+            if (!mic_active) {
+                mic_close();
+                return;
+            }
+            // Recover once seamlessly if the new route keeps the same sample rate; otherwise finish with captured speech.
+            if (cfg_reopens++ > 0 || !mic_open(true)) {
+                mic_close();
+                note(@"audio route changed mid-dictation, finishing captured audio");
+                post(EV_FINISH, 0);
+            }
+        });
     }];
     return true;
 }
 
+static bool mic_auth_ok;
 bool mac_audio_start(void) {
-    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return false;
+    if (!mic_auth_ok) {
+        mic_auth_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+        if (!mic_auth_ok) return false;
+    }
     cfg_reopens = 0;
     // Rewinding is only safe while the audio thread is stopped, so a warm microphone keeps appending.
     if (engine.isRunning && atomic_load(&written) > (uint64_t)(rate * MAX_SECONDS / 2)) mic_close();
@@ -511,8 +602,10 @@ static NSMutableDictionary<NSNumber *, NSString *> *texts;
 // Dropping a job stops it, or keeps it from starting.
 static uint64_t stt_job;
 static _Atomic bool stt_stop;
+static _Atomic bool app_closing;
+static bool app_terminating;
 static NSMutableSet<NSNumber *> *stt_dropped;
-static bool stt_stopped(void *u) { return stt_stop; }
+static bool stt_stopped(void *u) { return stt_stop || app_closing; }
 void mac_stt_drop(uint64_t ident) {
     @synchronized(stt_dropped) {
         if (stt_job == ident) stt_stop = true;
@@ -641,8 +734,19 @@ static NSString *run_stt(const float *pcm, int n) { return run_stt_inner(pcm, n,
 
 // Metal aborts the process when a model is still loaded at exit.
 void mac_close(void) {
+    app_closing = true;
+    stt_stop = true;
     mic_close();
-    dispatch_sync(stt_queue, ^{ if (stt) transcribe_close(stt); stt = NULL; });
+    mac_active(false);
+    dispatch_sync(stt_queue, ^{
+        if (stt) transcribe_session_free(stt);
+        stt = NULL;
+    });
+    io_flush();
+    if (app_terminating) {
+        app_terminating = false;
+        [NSApp replyToApplicationShouldTerminate:YES];
+    }
 }
 
 static NSMutableData *to_16k(NSData *raw, double in_rate) {
@@ -739,6 +843,7 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     // Copy raw PCM synchronously so a subsequent cold mic rewind cannot race, then resample off the main thread.
     NSData *raw = to > from ? [NSData dataWithBytes:samples + from length:(size_t)(to - from) * sizeof(float)] : nil;
     dispatch_async(stt_queue, ^{
+        if (app_closing) return;
         bool dropped;
         @synchronized(stt_dropped) {
             dropped = [stt_dropped containsObject:@(ident)];
@@ -748,7 +853,8 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
             stt_stop = false;
         }
         NSMutableData *pcm = raw ? to_16k(raw, local_rate) : nil;
-        NSString *t = pcm ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
+        NSString *t = pcm && !app_closing ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
+        if (app_closing) return;
         @synchronized(texts) { texts[@(ident)] = t ?: @""; }
         post(EV_STT, ident);
     });
@@ -894,6 +1000,12 @@ size_t mac_take(uint64_t ident, uint8_t *out, size_t cap) {
 }
 
 // ---- paste into the front app: layout-aware ⌘V, promise-safe snapshot, lazy read-receipt restore ----
+static int cached_v_keycode = -1;
+static void on_input_source_changed(CFNotificationCenterRef c, void *o, CFNotificationName n, const void *obj, CFDictionaryRef u) {
+    (void)c; (void)o; (void)n; (void)obj; (void)u;
+    cached_v_keycode = -1;
+}
+
 static int find_v_in_source(TISInputSourceRef src) {
     if (!src) return -1;
     CFDataRef data = (CFDataRef)TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData);
@@ -904,7 +1016,7 @@ static int find_v_in_source(TISInputSourceRef src) {
         UInt32 dead = 0;
         UniChar chars[8] = {0};
         UniCharCount len = 0;
-        if (UCKeyTranslate(layout, kc, kUCKeyActionDown, (cmdKey >> 8), kbdType, kUCKeyTranslateNoDeadKeysBit, &dead, 8, &len, chars) == noErr && len > 0) {
+        if (UCKeyTranslate(layout, kc, kUCKeyActionDisplay, (cmdKey >> 8), kbdType, kUCKeyTranslateNoDeadKeysMask, &dead, 8, &len, chars) == noErr && len == 1) {
             if (chars[0] == 'v' || chars[0] == 'V') return (int)kc;
         }
     }
@@ -912,14 +1024,17 @@ static int find_v_in_source(TISInputSourceRef src) {
 }
 
 static CGKeyCode paste_v_keycode(void) {
+    if (cached_v_keycode >= 0) return (CGKeyCode)cached_v_keycode;
     TISInputSourceRef cur = TISCopyCurrentKeyboardLayoutInputSource();
     int kc = find_v_in_source(cur);
     if (cur) CFRelease(cur);
-    if (kc >= 0) return (CGKeyCode)kc;
-    TISInputSourceRef ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
-    kc = find_v_in_source(ascii);
-    if (ascii) CFRelease(ascii);
-    return kc >= 0 ? (CGKeyCode)kc : (CGKeyCode)kVK_ANSI_V;
+    if (kc < 0) {
+        TISInputSourceRef ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+        kc = find_v_in_source(ascii);
+        if (ascii) CFRelease(ascii);
+    }
+    cached_v_keycode = kc >= 0 ? kc : kVK_ANSI_V;
+    return (CGKeyCode)cached_v_keycode;
 }
 
 static BOOL is_promise_uti(NSString *t) {
@@ -952,25 +1067,31 @@ static NSDictionary<NSString *, NSNumber *> *pasteboard_flags(NSPasteboard *pb) 
 }
 
 static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *valid) {
+    NSArray<NSPasteboardType> *pb_types = pb.types;
+    // Universal Clipboard remote items can block dataForType: for seconds; skip snapshot instead of stalling.
+    if ([pb_types containsObject:@"com.apple.is-remote-clipboard"]) { *valid = NO; return nil; }
     NSArray<NSPasteboardItem *> *items = pb.pasteboardItems;
     if (!items) { *valid = NO; return nil; }
     *valid = YES;
     NSDictionary<NSString *, NSNumber *> *flags = pasteboard_flags(pb);
     NSMutableArray<NSPasteboardItem *> *out = [NSMutableArray new];
     size_t total = 0;
+    BOOL skipped_any = NO;
     for (NSPasteboardItem *it in items) {
         NSPasteboardItem *copy = [NSPasteboardItem new];
         BOOL any = NO, has_png = [it.types containsObject:NSPasteboardTypePNG];
         for (NSPasteboardType t in it.types) {
-            if (is_promise_uti(t)) continue;
+            if ([t isEqualToString:@"com.apple.is-remote-clipboard"]) { *valid = NO; return nil; }
+            if (is_promise_uti(t)) { skipped_any = YES; continue; }
             // Skip redundant uncompressed TIFF when the same item already carries lossless PNG.
             if (has_png && [t isEqualToString:NSPasteboardTypeTIFF]) continue;
             NSNumber *f = flags[t];
-            if (f && (f.unsignedIntValue & kPasteboardFlavorPromised)) continue;
+            if (f && (f.unsignedIntValue & kPasteboardFlavorPromised)) { skipped_any = YES; continue; }
             NSData *d = [it dataForType:t];
-            if (!d) continue;
-            if (total + d.length > SNAPSHOT_MAX_BYTES) {
+            if (!d) { skipped_any = YES; continue; }
+            if (d.length > SNAPSHOT_FLAVOR_MAX_BYTES || total + d.length > SNAPSHOT_MAX_BYTES) {
                 note([NSString stringWithFormat:@"clipboard flavor %@ skipped (%zu bytes over cap)", t, (size_t)d.length]);
+                skipped_any = YES;
                 continue;
             }
             [copy setData:d forType:t];
@@ -979,35 +1100,25 @@ static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *
         }
         if (any) [out addObject:copy];
     }
-    // If the clipboard had items we could not save (e.g. >16 MiB or promise-only), do not wipe to empty on restore.
-    if (items.count > 0 && out.count == 0) *valid = NO;
+    // Never partially overwrite a clipboard whose items could not be snapshotted completely.
+    if (skipped_any || (items.count > 0 && out.count == 0)) *valid = NO;
     return out;
 }
 
 static void post_cmd_v(CGKeyCode v_code) {
-    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
-    CGEventRef cmd_down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_Command, true);
-    CGEventSetFlags(cmd_down, kCGEventFlagMaskCommand);
-    CGEventSetIntegerValueField(cmd_down, kCGEventSourceUserData, PASTE_EVENT_TAG);
+    // Private event source avoids leaking Command into combined session state; NX_DEVICELCMDKEYMASK is required by Flutter.
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventFlags flags = kCGEventFlagMaskCommand | NX_DEVICELCMDKEYMASK;
     CGEventRef v_down = CGEventCreateKeyboardEvent(src, v_code, true);
-    CGEventSetFlags(v_down, kCGEventFlagMaskCommand);
+    CGEventSetFlags(v_down, flags);
     CGEventSetIntegerValueField(v_down, kCGEventSourceUserData, PASTE_EVENT_TAG);
     CGEventRef v_up = CGEventCreateKeyboardEvent(src, v_code, false);
-    CGEventSetFlags(v_up, kCGEventFlagMaskCommand);
+    CGEventSetFlags(v_up, flags);
     CGEventSetIntegerValueField(v_up, kCGEventSourceUserData, PASTE_EVENT_TAG);
-    CGEventRef cmd_up = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_Command, false);
-    CGEventSetFlags(cmd_up, 0);
-    CGEventSetIntegerValueField(cmd_up, kCGEventSourceUserData, PASTE_EVENT_TAG);
-    CGEventPost(kCGSessionEventTap, cmd_down);
     CGEventPost(kCGSessionEventTap, v_down);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        CGEventPost(kCGSessionEventTap, v_up);
-        CGEventPost(kCGSessionEventTap, cmd_up);
-        CFRelease(v_up);
-        CFRelease(cmd_up);
-    });
-    CFRelease(cmd_down);
+    CGEventPost(kCGSessionEventTap, v_up);
     CFRelease(v_down);
+    CFRelease(v_up);
     if (src) CFRelease(src);
 }
 
@@ -1032,28 +1143,8 @@ static void post_cmd_v(CGKeyCode v_code) {
     NSPasteboardItem *keep = [NSPasteboardItem new];
     [keep setString:s forType:NSPasteboardTypeString];
     [keep setString:@"" forType:@"org.nspasteboard.AutoGeneratedType"];
-    [pb clearContents];
+    [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
     [pb writeObjects:@[ keep ]];
-}
-- (void)drainAndPost:(uint64_t)tx attemptsLeft:(int)left keyCode:(CGKeyCode)kc {
-    if (tx != self.txId) return;
-    CGEventFlags held = CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
-        (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate | kCGEventFlagMaskShift);
-    if (held && left > 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-            [self drainAndPost:tx attemptsLeft:left - 1 keyCode:kc];
-        });
-        return;
-    }
-    self.posted = YES;
-    post_cmd_v(kc);
-    if (self.earlyRead) {
-        // Another app already materialized the promise before ⌘V, so pasteboardd will not call us again; restore 500 ms after ⌘V.
-        self.consumed = YES;
-        [self.fallbackTimer invalidate];
-        self.fallbackTimer = nil;
-        [self scheduleRestore:tx delay:0.5];
-    }
 }
 - (void)scheduleRestore:(uint64_t)tx delay:(NSTimeInterval)delay {
     [self.restoreTimer invalidate];
@@ -1063,7 +1154,7 @@ static void post_cmd_v(CGKeyCode v_code) {
         if (!p || p.txId != tx) return;
         NSPasteboard *gpb = NSPasteboard.generalPasteboard;
         if (gpb.changeCount == p.expectedCount && p.savedValid) {
-            [gpb clearContents];
+            [gpb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
             if (p.savedItems.count) {
                 NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray new];
                 for (NSUInteger i = 0; i < p.savedItems.count; i++) {
@@ -1088,7 +1179,7 @@ static void post_cmd_v(CGKeyCode v_code) {
 - (void)paste:(NSString *)s {
     [self cancelTimers];
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    if (!AXIsProcessTrusted()) {
+    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) {
         self.active = NO;
         self.savedItems = nil;
         [self writeKeep:s];
@@ -1109,13 +1200,22 @@ static void post_cmd_v(CGKeyCode v_code) {
     NSPasteboardItem *item = [NSPasteboardItem new];
     [item setDataProvider:self forTypes:@[ NSPasteboardTypeString ]];
     [item setString:@"" forType:@"org.nspasteboard.TransientType"];
+    [item setString:@"" forType:@"org.nspasteboard.ConcealedType"];
     [item setString:@"" forType:@"org.nspasteboard.AutoGeneratedType"];
-    [pb clearContents];
+    [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
     [pb writeObjects:@[ item ]];
     self.expectedCount = pb.changeCount;
 
     CGKeyCode kc = paste_v_keycode();
-    [self drainAndPost:tx attemptsLeft:13 keyCode:kc];
+    self.posted = YES;
+    post_cmd_v(kc);
+    if (self.earlyRead) {
+        // A clipboard manager already materialized the promise before ⌘V; keep the transcript rather than racing a stale restore.
+        self.consumed = YES;
+        self.active = NO;
+        self.savedItems = nil;
+        return;
+    }
 
     __weak PasteSession *me = self;
     self.fallbackTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:NO block:^(NSTimer *t) {
@@ -1252,6 +1352,12 @@ void status_set_overlay(uint32_t state) {
     else settings_open(PAGE_GENERAL);
     return NO;
 }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    (void)sender;
+    app_terminating = true;
+    post(EV_QUIT, 0);
+    return NSTerminateLater;
+}
 @end
 /// The icon's ribbon A as a flat shape. The menu bar gives it the colour of its neighbours.
 static NSImage *bar_icon(void) {
@@ -1280,6 +1386,44 @@ static NSImage *bar_icon(void) {
     return flat;
 }
 static Menu *menu_target;
+static dispatch_source_t sigterm_src, sigint_src;
+
+static void install_lifecycle_handlers(bool ui) {
+    signal(SIGTERM, SIG_IGN);
+    signal(SIGINT, SIG_IGN);
+    sigterm_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGTERM, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(sigterm_src, ^{ post(EV_QUIT, 0); });
+    dispatch_resume(sigterm_src);
+    sigint_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(sigint_src, ^{ post(EV_QUIT, 0); });
+    dispatch_resume(sigint_src);
+    if (!ui) return;
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, on_input_source_changed,
+                                    kTISNotifySelectedKeyboardInputSourceChanged, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
+    [ws addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        shortcut_reset();
+        if (mic_active) post(EV_CANCEL, 0);
+        else mic_close();
+        io_flush();
+    }];
+    [ws addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        shortcut_reset();
+        if (!mic_active) mic_close();
+    }];
+    [ws addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        shortcut_reset();
+        if (mic_active) post(EV_CANCEL, 0);
+        else mic_close();
+    }];
+    [ws addObserverForName:NSWorkspaceWillPowerOffNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        (void)n;
+        post(EV_QUIT, 0);
+    }];
+}
 
 void mac_init(bool ui) {
     ui_running = ui;
@@ -1304,6 +1448,7 @@ void mac_init(bool ui) {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
+    install_lifecycle_handlers(ui);
     if (!ui) return;
     overlay_make();
     // Without this menu, copy and paste do nothing in the settings window.

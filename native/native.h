@@ -21,6 +21,8 @@ NSInteger overlay_pick_screen(const NSRect *frames, NSInteger count, bool has_ax
 
 /// Starts watching the shortcut. Called again until Accessibility is granted.
 void shortcut_try(void);
+/// Clears held/foreign modifier latches after sleep, wake, or Secure Input transitions.
+void shortcut_reset(void);
 /// What to print on the key caps, for example ⌃ and ⌥.
 NSArray<NSString *> *shortcut_caps(void);
 /// Human-readable French trigger hint matching the active shortcut, hold, and tap settings.
@@ -67,3 +69,4 @@ void audio_set_preferred_uid(NSString *uid);
 enum { CARET_PROSE = 0, CARET_SEARCH = 1, CARET_TERMINAL = 2, CARET_CODE = 3 };
 uint32_t caret_classify_app(NSString *bundle_id, NSString *subrole);
 void caret_split_window(NSString *chunk, NSUInteger before_units, NSString **out_before, NSString **out_after);
+bool caret_last_secure(void);

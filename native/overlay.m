@@ -60,6 +60,7 @@ void overlay_make(void) {
     [v addSubview:label];
     ticker = [Ticker new];
     display = [v displayLinkWithTarget:ticker selector:@selector(tick:)];
+    display.preferredFrameRateRange = CAFrameRateRangeMake(30, 60, 60);
     display.paused = YES;
     [display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     for (int d = 0; d < 2; d++) overlay_preview(d);
@@ -186,6 +187,7 @@ static void leave(double seconds, double delay, uint64_t mine, const uint64_t *t
                             completionHandler:^{
                                 if (mine != *turn) return;
                                 display.paused = YES;
+                                canvas.contents = nil;
                                 [pill orderOut:nil];
                             }];
     });
@@ -211,32 +213,27 @@ NSInteger overlay_pick_screen(const NSRect *frames, NSInteger count, bool has_ax
 }
 
 static bool front_window_rect(CGRect *out) {
-    if (!AXIsProcessTrusted()) return false;
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     if (!front) return false;
-    AXUIElementRef app = AXUIElementCreateApplication(front.processIdentifier);
-    AXUIElementSetMessagingTimeout(app, 0.05f);
-    CFTypeRef win = NULL;
-    if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &win) != kAXErrorSuccess || !win) {
-        AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute, &win);
+    pid_t pid = front.processIdentifier;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return false;
+    CGFloat best_area = 0;
+    CGRect best = CGRectZero;
+    for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
+        NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
+        if ([w[(__bridge id)kCGWindowOwnerPID] intValue] != pid) continue;
+        if ([w[(__bridge id)kCGWindowLayer] intValue] != 0) continue;
+        CGRect b = CGRectZero;
+        if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds], &b)) {
+            CGFloat area = b.size.width * b.size.height;
+            if (area > best_area) { best_area = area; best = b; }
+        }
     }
-    CFRelease(app);
-    if (!win) return false;
-    AXUIElementSetMessagingTimeout((AXUIElementRef)win, 0.05f);
-    CFTypeRef pos_ref = NULL, size_ref = NULL;
-    CGPoint pos = CGPointZero;
-    CGSize size = CGSizeZero;
-    bool ok = AXUIElementCopyAttributeValue((AXUIElementRef)win, kAXPositionAttribute, &pos_ref) == kAXErrorSuccess && pos_ref &&
-        CFGetTypeID(pos_ref) == AXValueGetTypeID() &&
-        AXUIElementCopyAttributeValue((AXUIElementRef)win, kAXSizeAttribute, &size_ref) == kAXErrorSuccess && size_ref &&
-        CFGetTypeID(size_ref) == AXValueGetTypeID() &&
-        AXValueGetValue((AXValueRef)pos_ref, kAXValueCGPointType, &pos) &&
-        AXValueGetValue((AXValueRef)size_ref, kAXValueCGSizeType, &size);
-    if (pos_ref) CFRelease(pos_ref);
-    if (size_ref) CFRelease(size_ref);
-    CFRelease(win);
-    if (ok) *out = CGRectMake(pos.x, pos.y, size.width, size.height);
-    return ok;
+    CFRelease(list);
+    if (best_area <= 0) return false;
+    *out = best;
+    return true;
 }
 
 static NSScreen *active_screen(void) {

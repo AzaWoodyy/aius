@@ -113,6 +113,8 @@ static void on_key(NSEvent *e) {
         if (held && current.side && current.side != kVK_Function && e.timestamp - held_since < 1) { held = false; foreign = true; post(EV_CANCEL, 1); }
         return;
     }
+    // Ignore synthetic trackpad/F3 SecondaryFn flagsChanged events (keyCode 0) so they never false-trigger or latch `foreign`.
+    if (e.keyCode == 0 && (e.modifierFlags & FN) && !(e.modifierFlags & FOUR)) return;
     // The arrow keys raise the fn flag too, so it only counts when it is the shortcut.
     NSEventModifierFlags f = e.modifierFlags & (FOUR | current.mods);
     if (f == 0) foreign = false;
@@ -199,6 +201,11 @@ void shortcut_record_stop(void) {
     reserve(current);
 }
 
+void shortcut_reset(void) {
+    held = false;
+    foreign = false;
+}
+
 void shortcut_try(void) {
     static bool started;
     const NSEventMask m = NSEventMaskFlagsChanged | NSEventMaskKeyDown;
@@ -212,10 +219,12 @@ void shortcut_try(void) {
             on_key(e);
             return e;
         }];
+        // FlagsChanged global delivery requires no Accessibility permission.
+        [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^(NSEvent *e) { if (!recording) on_key(e); }];
     }
-    // The system delivers other apps' keys only once Accessibility is granted, so this is retried until it is.
+    // KeyDown and mouse events from other apps require Accessibility, so retry until granted.
     if (ready || !AXIsProcessTrusted()) return;
     ready = true;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:m | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) { if (!recording) on_key(e); }];
+    [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) { if (!recording) on_key(e); }];
     note(@"hotkey ready");
 }

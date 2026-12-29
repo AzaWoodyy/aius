@@ -2,6 +2,7 @@
 // Runs once off the main thread when dictation finishes, in parallel with STT and cleanup.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #include <os/lock.h>
 #include <string.h>
 #include <unistd.h>
@@ -135,7 +136,8 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     if (stale) return;
 
     AXUIElementRef sys = AXUIElementCreateSystemWide();
-    AXUIElementSetMessagingTimeout(sys, CARET_AX_TIMEOUT);
+    static dispatch_once_t ax_timeout_once;
+    dispatch_once(&ax_timeout_once, ^{ AXUIElementSetMessagingTimeout(sys, CARET_AX_TIMEOUT); });
     CFTypeRef focused = NULL;
     if (AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused) != kAXErrorSuccess || !focused) {
         CFRelease(sys);
@@ -157,18 +159,18 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     CFArrayRef values = NULL;
     AXError err = AXUIElementCopyMultipleAttributeValues(el, attrArray, 0, &values);
     CFRelease(attrArray);
-    if (err != kAXErrorSuccess || !values || CFArrayGetCount(values) != 3) {
+    if (err != kAXErrorSuccess || !values || CFGetTypeID(values) != CFArrayGetTypeID() || CFArrayGetCount(values) != 3) {
         if (values) CFRelease(values);
         CFRelease(focused);
         return;
     }
 
     NSString *subrole = nil;
-    bool secure = false;
+    bool secure = IsSecureEventInputEnabled();
     CFTypeRef sub = CFArrayGetValueAtIndex(values, 0);
     if (sub && CFGetTypeID(sub) == CFStringGetTypeID()) {
         subrole = [(__bridge NSString *)sub copy];
-        secure = CFEqual(sub, kAXSecureTextFieldSubrole);
+        if (CFEqual(sub, kAXSecureTextFieldSubrole)) secure = true;
     }
 
     NSString *effective_bundle = front_bundle;
@@ -178,18 +180,20 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     }
     uint32_t kind = caret_classify_app(effective_bundle, subrole);
 
-    CFRange sel = {0, 0};
-    CFTypeRef rng = CFArrayGetValueAtIndex(values, 1);
-    bool hasRange = !secure && rng && CFGetTypeID(rng) == AXValueGetTypeID() &&
-                    AXValueGetType((AXValueRef)rng) == kAXValueCFRangeType &&
-                    AXValueGetValue((AXValueRef)rng, kAXValueCFRangeType, &sel) &&
-                    sel.location >= 0 && sel.length >= 0;
-
     int64_t totalChars = -1;
     CFTypeRef num = CFArrayGetValueAtIndex(values, 2);
     if (num && CFGetTypeID(num) == CFNumberGetTypeID()) {
         CFNumberGetValue((CFNumberRef)num, kCFNumberSInt64Type, &totalChars);
     }
+
+    CFRange sel = {0, 0};
+    CFTypeRef rng = CFArrayGetValueAtIndex(values, 1);
+    bool hasRange = !secure && rng && CFGetTypeID(rng) == AXValueGetTypeID() &&
+                    AXValueGetType((AXValueRef)rng) == kAXValueCFRangeType &&
+                    AXValueGetValue((AXValueRef)rng, kAXValueCFRangeType, &sel) &&
+                    sel.location >= 0 && sel.length >= 0 &&
+                    sel.location != (CFIndex)NSNotFound &&
+                    (totalChars < 0 || (sel.location <= totalChars && sel.length <= totalChars - sel.location));
     CFRelease(values);
 
     NSString *before = @"";
@@ -201,7 +205,8 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
         NSInteger bLen = loc - bStart;
         NSInteger aStart = loc + slen;
         NSInteger aLen = totalChars >= 0 ? MAX(0, MIN(CARET_WINDOW, (NSInteger)totalChars - aStart)) : CARET_WINDOW;
-        bool got = (bLen == 0 && aLen == 0);
+        // Guard against Electron/VSCode reporting bogus {0, 0} with unknown totalChars and no readable text.
+        bool got = (bLen == 0 && aLen == 0 && totalChars == 0);
 
         if (!got && slen == 0) {
             NSString *chunk = ax_string_for_range(el, bStart, bLen + aLen);
@@ -233,19 +238,21 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
             }
         }
 
-        // Bounded fallback only for small text controls that do not implement kAXStringForRange.
+        // Bounded fallback only for small text controls whose AXValue length matches totalChars.
         if (!got && totalChars >= 0 && totalChars <= CARET_MAX_VALUE_FALLBACK) {
             CFTypeRef val = NULL;
             if (AXUIElementCopyAttributeValue(el, kAXValueAttribute, &val) == kAXErrorSuccess && val) {
                 if (CFGetTypeID(val) == CFStringGetTypeID()) {
                     NSString *s = (__bridge NSString *)val;
                     NSInteger len = (NSInteger)s.length;
-                    NSInteger cloc = MIN(loc, len);
-                    NSInteger cend = MIN(cloc + slen, len);
-                    NSInteger bs = MAX(0, cloc - CARET_WINDOW);
-                    NSInteger ae = MIN(len, cend + CARET_WINDOW);
-                    if (cloc > bs) before = trim_edge_surrogates([s substringWithRange:NSMakeRange((NSUInteger)bs, (NSUInteger)(cloc - bs))], YES, YES);
-                    if (ae > cend) after = trim_edge_surrogates([s substringWithRange:NSMakeRange((NSUInteger)cend, (NSUInteger)(ae - cend))], YES, YES);
+                    if (len == totalChars) {
+                        NSInteger cloc = MIN(loc, len);
+                        NSInteger cend = MIN(cloc + slen, len);
+                        NSInteger bs = MAX(0, cloc - CARET_WINDOW);
+                        NSInteger ae = MIN(len, cend + CARET_WINDOW);
+                        if (cloc > bs) before = trim_edge_surrogates([s substringWithRange:NSMakeRange((NSUInteger)bs, (NSUInteger)(cloc - bs))], YES, YES);
+                        if (ae > cend) after = trim_edge_surrogates([s substringWithRange:NSMakeRange((NSUInteger)cend, (NSUInteger)(ae - cend))], YES, YES);
+                    }
                 }
                 CFRelease(val);
             }
@@ -269,23 +276,33 @@ void mac_caret_probe(uint64_t session) {
     pid_t pid = front.processIdentifier;
     NSString *bundle = [front.bundleIdentifier copy] ?: @"";
     uint32_t bkind = caret_classify_app(bundle, nil);
+    bool sec = IsSecureEventInputEnabled();
 
     os_unfair_lock_lock(&caret_lock);
     caret_cache.session = session;
     caret_cache.front_pid = pid;
     caret_cache.bundle_kind = bkind;
     caret_cache.kind = bkind;
-    caret_cache.ready = false;
-    caret_cache.secure = false;
+    caret_cache.ready = sec;
+    caret_cache.secure = sec;
     caret_cache.before_len = 0;
     caret_cache.after_len = 0;
     os_unfair_lock_unlock(&caret_lock);
 
-    if (!AXIsProcessTrusted() || pid <= 0 || pid == getpid()) return;
+    if (sec || !AXIsProcessTrusted() || pid <= 0 || pid == getpid()) return;
     if (!caret_queue) caret_queue = dispatch_queue_create("aius.caret", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     dispatch_async(caret_queue, ^{
         @autoreleasepool { run_caret_probe(session, pid, bundle); }
     });
+}
+
+bool caret_last_secure(void) {
+    if (IsSecureEventInputEnabled()) return true;
+    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    os_unfair_lock_lock(&caret_lock);
+    bool sec = (caret_cache.front_pid == pid && caret_cache.secure);
+    os_unfair_lock_unlock(&caret_lock);
+    return sec;
 }
 
 uint32_t mac_caret_kind(uint64_t session) {
