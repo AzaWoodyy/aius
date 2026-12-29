@@ -45,7 +45,7 @@ Measured on an Apple M4 (16 GB, macOS 27.2) with `cohere-transcribe-2.0-nano-Q8_
 Aius has **zero telemetry** and never sends audio off your Mac.
 
 - **Local speech:** microphone capture, resampling, VAD, and transcription all stay on-device. Audio chunks are `mmap`-allocated on demand and returned to macOS via `madvise(MADV_FREE_REUSABLE)` 3 s after dictation ends.
-- **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot. Turn cleanup off in the menu bar or settings for 100% offline interactive dictation (note: the CLI WAV replay mode uses any saved Keychain provider key regardless of the menu toggle).
+- **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). With an invited Aius key, the same text goes through `aius.enzoneault.dev`, which forwards it to Cerebras or Groq and never stores or logs it. While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot (for the Aius relay, a `GET /models` with the key). Turn cleanup off in the menu bar or settings for 100% offline interactive dictation (note: the CLI WAV replay mode uses any saved Keychain provider key regardless of the menu toggle).
 - **Password fields excluded:** when macOS Secure Input is active or the focused control is a password field, Aius skips both cloud cleanup and local history.
 - **Local history & logs:** dictations are stored in plaintext in `~/Library/Application Support/Aius/history.jsonl` (`0600` inside a `0700` folder) until you clear or delete them in **Historique**. Timing logs go to `~/Library/Logs/Aius/aius.log` (`0600`) and never contain dictated text.
 - **API keys:** keys are stored in the macOS login Keychain under service `dictation-relay` via `/usr/bin/security`. This avoids password prompts after local rebuilds; the trade-off is that another process running under your user account can also query `/usr/bin/security` for that item without prompting.
@@ -112,7 +112,7 @@ Aius asks for **Microphone** (to listen) and **Accessibility** (to observe the g
 
 By default `./make.sh` signs ad hoc (`codesign --sign -`). Because macOS ties Accessibility permissions to a binary's code signature, an ad-hoc build may require re-granting permission after rebuilds. To keep permissions stable across rebuilds, place a local self-signed code-signing keychain in `.signing/t.keychain-db` and certificate in `.signing/c.pem` (gitignored); `./make.sh` picks it up automatically.
 
-For optional cloud cleanup, open **Réglages → Nettoyage** from the menu bar icon and paste a [Cerebras](https://cloud.cerebras.ai/) and/or [Groq](https://console.groq.com/) API key.
+For optional cloud cleanup, open **Réglages → Nettoyage** from the menu bar icon and paste a [Cerebras](https://cloud.cerebras.ai/) and/or [Groq](https://console.groq.com/) API key. The **Accès Aius** key is for people invited to the author's private relay.
 
 ## Develop & test
 

@@ -11,8 +11,12 @@
 static const CGFloat WIDE = 580, TALL = 600, EDGE = 28, INNER = 524;
 /// Enough for years of dictations, and still read at once.
 static const NSUInteger HISTORY_BYTES = 8 << 20;
+/// The cleanup services, in the order the app asks them.
+static NSArray<NSString *> *services(void) { return @[ @"aius", @"cerebras", @"groq" ]; }
+static NSArray<NSString *> *service_names(void) { return @[ @"Accès Aius", @"Cerebras", @"Groq" ]; }
+static NSArray<NSString *> *service_help(void) { return @[ @"Sur invitation", @"Avec ta propre clé", @"Avec ta propre clé, en secours" ]; }
 /// Where each service lets its user create a key.
-static NSDictionary<NSString *, NSString *> *key_pages(void) { return @{@"groq" : @"https://console.groq.com/keys", @"cerebras" : @"https://cloud.cerebras.ai"}; }
+static NSDictionary<NSString *, NSString *> *key_pages(void) { return @{@"aius" : @"https://aius.enzoneault.dev", @"groq" : @"https://console.groq.com/keys", @"cerebras" : @"https://cloud.cerebras.ai"}; }
 
 static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 
@@ -152,6 +156,7 @@ static void request_ax_permission(void) {
 }
 
 static NSString *provider_label(NSString *by) {
+    if ([by isEqualToString:@"aius"]) return @"Aius";
     if ([by isEqualToString:@"cerebras"]) return @"Cerebras";
     if ([by isEqualToString:@"groq"]) return @"Groq";
     return nil;
@@ -541,17 +546,15 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
 - (void)refresh_cleanup_lines {
     if (!cleanup_switch) return;
     cleanup_switch.state = cleanup_on();
-    NSArray *services = @[ @"cerebras", @"groq" ];
-    NSArray *base_help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
-    BOOL has_primary = key_known(@"cerebras");
-    for (NSUInteger i = 0; i < 2 && i < service_lines.count; i++) {
+    BOOL has_primary = NO; // a service listed before this one has a key
+    for (NSUInteger i = 0; i < service_lines.count; i++) {
         NSTextField *line = service_lines[i];
-        BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);
+        BOOL mine = [entering isEqual:services()[i]], known = key_known(services()[i]);
         if (mine && key_trouble) {
             line.stringValue = key_trouble;
             line.textColor = rgb(0xf0b49e);
         } else if (known) {
-            NSDictionary<NSString *, NSNumber *> *h = provider_health(services[i]);
+            NSDictionary<NSString *, NSNumber *> *h = provider_health(services()[i]);
             if (h && h[@"seen"].boolValue) {
                 if (h[@"ok"].boolValue) {
                     line.attributedStringValue = dot_status_line(rgb(0x7fd3a5), [NSString stringWithFormat:@"Prêt · dernier appel %ld ms", (long)h[@"ms"].integerValue], soft());
@@ -560,15 +563,16 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
                     NSString *err = st > 0 ? [NSString stringWithFormat:@"Erreur HTTP %ld · dernier essai", (long)st] : @"Pas de réponse · dernier essai";
                     line.attributedStringValue = dot_status_line(rgb(0xf0b49e), err, rgb(0xf0b49e));
                 }
-            } else if (i == 0 || !has_primary) {
+            } else if (!has_primary) {
                 line.attributedStringValue = dot_status_line(rgb(0x7fd3a5), @"Utilisé en premier · prêt", soft());
             } else {
                 line.attributedStringValue = dot_status_line(rgb(0x8aa4c4), @"En veille · relais à 400 ms", soft());
             }
         } else {
-            line.stringValue = base_help[i];
+            line.stringValue = service_help()[i];
             line.textColor = soft();
         }
+        has_primary |= known;
     }
 }
 
@@ -578,13 +582,12 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
     cleanup_switch.state = cleanup_on();
     [self row:c at:0 height:58 title:@"Nettoyer le texte" help:@"Enlève les euh et les répétitions, remet la ponctuation" right:cleanup_switch];
     [self heading:@"Services" at:188];
-    c = [self card:214 rows:@[ @66, @66 ]];
-    NSArray *services = @[ @"cerebras", @"groq" ], *names = @[ @"Cerebras", @"Groq" ];
-    NSArray *base_help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
+    c = [self card:214 rows:@[ @66, @66, @66 ]];
+    NSArray<NSString *> *names = service_names();
     NSMutableArray<NSTextField *> *lines = [NSMutableArray new];
     key = nil;
-    for (NSUInteger i = 0; i < 2; i++) {
-        BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);
+    for (NSUInteger i = 0; i < services().count; i++) {
+        BOOL mine = [entering isEqual:services()[i]], known = key_known(services()[i]);
         NSView *right;
         if (mine) {
             key = [Well well:NSMakeRect(0, 0, 185, 34) hint:@"Colle ta clé" secret:YES target:self action:@selector(save_key)];
@@ -602,16 +605,16 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
             }
             [state sizeToFit];
             Knob *b = [self knob:known ? @"Changer" : @"Ajouter" look:LOOK_PUSH action:@selector(enter_key:)];
-            b.identifier = services[i];
+            b.identifier = services()[i];
             b.accessibilityLabel = [NSString stringWithFormat:@"%@ la clé %@", known ? @"Changer" : @"Ajouter", names[i]];
             right = beside(@[ state, b ], 14);
         }
-        NSTextField *line = [self row:c at:66 * i height:66 title:names[i] help:base_help[i] right:right];
+        NSTextField *line = [self row:c at:66 * i height:66 title:names[i] help:service_help()[i] right:right];
         [lines addObject:line];
         Knob *site = [self knob:known ? @"Console" : @"Créer une clé" look:LOOK_SITE action:@selector(open_site:)];
-        site.identifier = services[i];
+        site.identifier = services()[i];
         site.accessibilityLabel = [NSString stringWithFormat:@"%@ %@ dans le navigateur", known ? @"Ouvrir la console" : @"Créer une clé", names[i]];
-        site.toolTip = key_pages()[services[i]];
+        site.toolTip = key_pages()[services()[i]];
         CGFloat after = [names[i] sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13]}].width;
         site.frameOrigin = NSMakePoint(16 + ceil(after) + 6, 66 * i + 14);
         [c addSubview:site];
@@ -620,11 +623,11 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
     [self refresh_cleanup_lines];
 
     // Privacy card with strictly symmetrical 14 pt top and bottom padding.
-    NSString *privacy_body = @"Ta voix reste sur ce Mac. Seul le texte dicté et les noms pertinents du dictionnaire partent vers Cerebras ou Groq. En cas d’échec, le texte brut est collé.";
+    NSString *privacy_body = @"Ta voix reste sur ce Mac. Seul le texte dicté et les noms pertinents du dictionnaire partent vers Cerebras ou Groq, en passant par le relais Aius si tu as un accès. En cas d’échec, le texte brut est collé.";
     CGFloat body_w = INNER - 32;
     CGFloat body_h = wrapped_height(privacy_body, body_w, 12, NSFontWeightRegular);
     CGFloat priv_h = 14 + 18 + 6 + body_h + 14;
-    Card *priv = [self card:368 rows:@[ @(priv_h) ]];
+    Card *priv = [self card:434 rows:@[ @(priv_h) ]];
     NSImage *lock = [[NSImage imageWithSystemSymbolName:@"lock.shield" accessibilityDescription:nil]
         imageWithSymbolConfiguration:[[NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightMedium]
             configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:soft()]]];

@@ -1360,6 +1360,9 @@ void mac_prewarm(const uint8_t *u, size_t un) {
     r.HTTPMethod = @"HEAD";
     r.assumesHTTP3Capable = YES;
     [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
+    if ([base isEqualToString:bases[@"aius"]] && keys[@"aius"]) { // the relay looks the account up now, not when the text is ready
+        r = request([base stringByAppendingString:@"/models"], @"aius");
+    }
     [[web dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *res, NSError *e) {
         (void)d; (void)res; (void)e;
     }] resume];
@@ -1398,7 +1401,7 @@ void key_save(NSString *service, NSString *key, void (^done)(NSString *)) {
     if ([key rangeOfString:@"^[A-Za-z0-9._-]{8,512}$" options:NSRegularExpressionSearch].location == NSNotFound) { dispatch_async(dispatch_get_main_queue(), ^{ done(@"Cette clé est mal formée"); }); return; }
     [[web dataTaskWithRequest:request_with([(bases[service] ?: @"") stringByAppendingString:@"/models"], key) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSInteger status = ((NSHTTPURLResponse *)r).statusCode;
-        NSString *why = e ? @"Pas de réponse, réessaie" : status == 401 || status == 403 ? @"Le service refuse cette clé" : status != 200 ? [NSString stringWithFormat:@"Le service répond %ld", (long)status] : nil;
+        NSString *why = e ? @"Pas de réponse, réessaie" : status == 403 && [service isEqualToString:@"aius"] ? @"Clé valide, mais ton compte n’est pas encore invité" : status == 401 || status == 403 ? @"Le service refuse cette clé" : status != 200 ? [NSString stringWithFormat:@"Le service répond %ld", (long)status] : nil;
         // Off the network queue, where a slow Keychain would hold back a dictation's answer.
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSString *trouble = why;
@@ -1764,7 +1767,7 @@ void status_set_overlay(uint32_t state) {
     }
     [m addItem:copy];
 
-    NSString *active_svc = key_known(@"cerebras") ? @"Cerebras" : key_known(@"groq") ? @"Groq" : nil;
+    NSString *active_svc = key_known(@"aius") ? @"Aius" : key_known(@"cerebras") ? @"Cerebras" : key_known(@"groq") ? @"Groq" : nil;
     NSString *clean_title = (cleanup_on() && active_svc) ? [NSString stringWithFormat:@"Nettoyer le texte (%@)", active_svc] : @"Nettoyer le texte";
     NSMenuItem *clean = [m addItemWithTitle:clean_title action:@selector(toggle_cleanup) keyEquivalent:@""];
     clean.target = self;
