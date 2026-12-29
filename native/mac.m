@@ -14,7 +14,7 @@
 #include "transcribe.h"
 
 enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 8, MAX_RATE = 192000 };
-static const size_t SNAPSHOT_MAX_BYTES = 8 * 1024 * 1024;
+static const size_t SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024;
 
 static NSString *str(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
@@ -175,8 +175,48 @@ static void mic_close(void) {
     active_mic_is_bt = false;
 }
 
-static bool mic_open(void) {
+static AVAudioSinkNode *make_sink(uint64_t cap) {
+    return [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(const AudioTimeStamp *t, AVAudioFrameCount n, const AudioBufferList *in) {
+        uint64_t w = atomic_load_explicit(&written, memory_order_relaxed);
+        if (w + n <= cap && in->mNumberBuffers > 0) {
+            float *dst = samples + w;
+            if (in->mNumberBuffers == 1) {
+                UInt32 ch = in->mBuffers[0].mNumberChannels;
+                const float *src = (const float *)in->mBuffers[0].mData;
+                if (!src) return noErr;
+                if (ch <= 1) {
+                    memcpy(dst, src, n * sizeof(float));
+                } else {
+                    UInt32 best = 0;
+                    float best_e = -1.0f;
+                    for (UInt32 c = 0; c < ch; c++) {
+                        float e = 0;
+                        for (AVAudioFrameCount i = 0; i < n; i++) { float v = src[i * ch + c]; e += v * v; }
+                        if (e > best_e) { best_e = e; best = c; }
+                    }
+                    for (AVAudioFrameCount i = 0; i < n; i++) dst[i] = src[i * ch + best];
+                }
+            } else {
+                const float *best_src = NULL;
+                float best_e = -1.0f;
+                for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
+                    const float *src = (const float *)in->mBuffers[b].mData;
+                    if (!src || in->mBuffers[b].mDataByteSize < n * sizeof(float)) continue;
+                    float e = 0;
+                    for (AVAudioFrameCount i = 0; i < n; i++) e += src[i] * src[i];
+                    if (e > best_e) { best_e = e; best_src = src; }
+                }
+                if (best_src) memcpy(dst, best_src, n * sizeof(float));
+            }
+            atomic_store_explicit(&written, w + n, memory_order_release);
+        }
+        return noErr;
+    }];
+}
+
+static bool mic_open(bool keep_rate) {
     if (engine.isRunning) return true;
+    double prev_rate = rate;
     mic_close();
     engine = [AVAudioEngine new];
     AudioDeviceID def = default_input_device();
@@ -192,44 +232,9 @@ static bool mic_open(void) {
     }
     AVAudioFormat *hw = [engine.inputNode outputFormatForBus:0];
     if (hw.sampleRate < 8000 || hw.sampleRate > MAX_RATE || hw.channelCount == 0) { mic_close(); return false; }
+    if (keep_rate && fabs(hw.sampleRate - prev_rate) > 1.0) { mic_close(); return false; }
     rate = hw.sampleRate;
-    const uint64_t cap = (uint64_t)(rate * MAX_SECONDS);
-    AVAudioSinkNode *sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(const AudioTimeStamp *t, AVAudioFrameCount n, const AudioBufferList *in) {
-        uint64_t w = atomic_load_explicit(&written, memory_order_relaxed);
-        if (w + n <= cap && in->mNumberBuffers > 0) {
-            float *dst = samples + w;
-            if (in->mNumberBuffers == 1) {
-                UInt32 ch = in->mBuffers[0].mNumberChannels;
-                const float *src = (const float *)in->mBuffers[0].mData;
-                if (!src) return noErr;
-                if (ch <= 1) {
-                    memcpy(dst, src, n * sizeof(float));
-                } else {
-                    float inv = 1.0f / (float)ch;
-                    for (AVAudioFrameCount i = 0; i < n; i++) {
-                        float acc = 0;
-                        for (UInt32 c = 0; c < ch; c++) acc += src[i * ch + c];
-                        dst[i] = acc * inv;
-                    }
-                }
-            } else {
-                memset(dst, 0, n * sizeof(float));
-                UInt32 used = 0;
-                for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
-                    const float *src = (const float *)in->mBuffers[b].mData;
-                    if (!src || in->mBuffers[b].mDataByteSize < n * sizeof(float)) continue;
-                    for (AVAudioFrameCount i = 0; i < n; i++) dst[i] += src[i];
-                    used++;
-                }
-                if (used > 1) {
-                    float inv = 1.0f / (float)used;
-                    for (AVAudioFrameCount i = 0; i < n; i++) dst[i] *= inv;
-                }
-            }
-            atomic_store_explicit(&written, w + n, memory_order_release);
-        }
-        return noErr;
-    }];
+    AVAudioSinkNode *sink = make_sink((uint64_t)(rate * MAX_SECONDS));
     @try { // a headset that changes profile makes these raise instead of returning an error
         [engine attachNode:sink];
         [engine connect:engine.inputNode to:sink format:hw];
@@ -253,7 +258,15 @@ static bool mic_open(void) {
                                                                 usingBlock:^(NSNotification *n) {
         if (watched != engine) return;
         note(@"audio configuration changed");
-        if (!mic_active) mic_close();
+        if (!mic_active) {
+            mic_close();
+            return;
+        }
+        // Recover seamlessly if the new route keeps the same sample rate; otherwise finish with captured speech.
+        if (!mic_open(true)) {
+            note(@"audio route rate changed mid-dictation, finishing captured audio");
+            post(EV_FINISH, 0);
+        }
     }];
     return true;
 }
@@ -264,7 +277,7 @@ bool mac_audio_start(void) {
     if (engine.isRunning && atomic_load(&written) > (uint64_t)(rate * MAX_SECONDS / 2)) mic_close();
     if (!engine.isRunning) {
         atomic_store(&written, 0);
-        if (!mic_open()) return false;
+        if (!mic_open(false)) return false;
     }
     mic_active = true;
     session_start = atomic_load(&written);
@@ -364,10 +377,10 @@ void mac_stt_drop(uint64_t ident) {
     }
 }
 
-static NSString *run_stt(const float *pcm, int n, bool verbatim) {
+static NSString *run_stt(const float *pcm, int n) {
     struct transcribe_run_params p;
     transcribe_run_params_init(&p);
-    p.transcript_style = verbatim ? TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM : TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+    p.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
     if (!stt || n <= 0) return nil;
     int status = transcribe_run(stt, pcm, n, &p);
     if (status == TRANSCRIBE_ERR_ABORTED) return nil;
@@ -420,13 +433,13 @@ void mac_stt_load(const uint8_t *p, size_t n) {
         if (transcribe_open(path.fileSystemRepresentation, NULL, NULL, &stt) == TRANSCRIBE_OK) {
             transcribe_set_abort_callback(stt, stt_stopped, NULL);
             float *silence = calloc(32000, sizeof(float));
-            run_stt(silence, 32000, false);
+            run_stt(silence, 32000);
             free(silence);
         }
         post(EV_READY, stt != NULL);
     });
 }
-void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms, bool verbatim) {
+void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     double local_rate = rate;
     uint64_t end = atomic_load_explicit(&written, memory_order_acquire);
     uint64_t from = session_start + (uint64_t)(from_ms * local_rate / 1000);
@@ -442,7 +455,7 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms, bool verbatim) {
             stt_stop = false;
         }
         NSMutableData *pcm = raw && !dropped ? to_16k(raw, local_rate) : nil;
-        NSString *t = pcm && !dropped ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float)), verbatim) : nil;
+        NSString *t = pcm && !dropped ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
         @synchronized(texts) { texts[@(ident)] = t ?: @""; }
         post(EV_STT, ident);
     });
@@ -575,18 +588,6 @@ static BOOL is_promise_uti(NSString *t) {
     return [low containsString:@"promise"] || [low isEqualToString:@"com.apple.finder.promisehfs"] || [low isEqualToString:@"nsfilespromisepboardtype"];
 }
 
-static BOOL is_safe_snapshot_uti(NSString *t) {
-    static NSSet<NSString *> *allowed;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        allowed = [NSSet setWithArray:@[
-            NSPasteboardTypeString, @"public.utf8-plain-text", @"public.utf16-plain-text", @"public.plain-text",
-            @"public.rtf", @"public.html", @"public.url", @"public.file-url", @"Apple URL pasteboard type", @"public.url-name"
-        ]];
-    });
-    return [allowed containsObject:t];
-}
-
 static NSDictionary<NSString *, NSNumber *> *pasteboard_flags(NSPasteboard *pb) {
     NSMutableDictionary<NSString *, NSNumber *> *out = [NSMutableDictionary new];
     PasteboardRef cpb = NULL;
@@ -620,9 +621,11 @@ static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *
     size_t total = 0;
     for (NSPasteboardItem *it in items) {
         NSPasteboardItem *copy = [NSPasteboardItem new];
-        BOOL any = NO;
+        BOOL any = NO, has_png = [it.types containsObject:NSPasteboardTypePNG];
         for (NSPasteboardType t in it.types) {
-            if (is_promise_uti(t) || !is_safe_snapshot_uti(t)) continue;
+            if (is_promise_uti(t)) continue;
+            // Skip redundant uncompressed TIFF when the same item already carries lossless PNG.
+            if (has_png && [t isEqualToString:NSPasteboardTypeTIFF]) continue;
             NSNumber *f = flags[t];
             if (f && (f.unsignedIntValue & kPasteboardFlavorPromised)) continue;
             NSData *d = [it dataForType:t];
@@ -633,6 +636,8 @@ static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *
         }
         if (any) [out addObject:copy];
     }
+    // If the clipboard had items we could not save (e.g. >16 MiB or promise-only), do not wipe to empty on restore.
+    if (items.count > 0 && out.count == 0) *valid = NO;
     return out;
 }
 
@@ -640,12 +645,16 @@ static void post_cmd_v(CGKeyCode v_code) {
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
     CGEventRef cmd_down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_Command, true);
     CGEventSetFlags(cmd_down, kCGEventFlagMaskCommand);
+    CGEventSetIntegerValueField(cmd_down, kCGEventSourceUserData, PASTE_EVENT_TAG);
     CGEventRef v_down = CGEventCreateKeyboardEvent(src, v_code, true);
     CGEventSetFlags(v_down, kCGEventFlagMaskCommand);
+    CGEventSetIntegerValueField(v_down, kCGEventSourceUserData, PASTE_EVENT_TAG);
     CGEventRef v_up = CGEventCreateKeyboardEvent(src, v_code, false);
     CGEventSetFlags(v_up, kCGEventFlagMaskCommand);
+    CGEventSetIntegerValueField(v_up, kCGEventSourceUserData, PASTE_EVENT_TAG);
     CGEventRef cmd_up = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_Command, false);
     CGEventSetFlags(cmd_up, 0);
+    CGEventSetIntegerValueField(cmd_up, kCGEventSourceUserData, PASTE_EVENT_TAG);
     CGEventPost(kCGSessionEventTap, cmd_down);
     CGEventPost(kCGSessionEventTap, v_down);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
@@ -660,7 +669,7 @@ static void post_cmd_v(CGKeyCode v_code) {
 }
 
 @interface PasteSession : NSObject <NSPasteboardItemDataProvider>
-@property(nonatomic) BOOL active, savedValid, consumed;
+@property(nonatomic) BOOL active, savedValid, posted, earlyRead, consumed;
 @property(nonatomic, strong) NSArray<NSPasteboardItem *> *savedItems;
 @property(nonatomic, copy) NSString *text;
 @property(nonatomic) uint64_t txId;
@@ -693,16 +702,54 @@ static void post_cmd_v(CGKeyCode v_code) {
         });
         return;
     }
+    self.posted = YES;
     post_cmd_v(kc);
+    if (self.earlyRead) {
+        // Another app already materialized the promise before ⌘V, so pasteboardd will not call us again; restore 500 ms after ⌘V.
+        self.consumed = YES;
+        [self.fallbackTimer invalidate];
+        self.fallbackTimer = nil;
+        [self scheduleRestore:tx delay:0.5];
+    }
+}
+- (void)scheduleRestore:(uint64_t)tx delay:(NSTimeInterval)delay {
+    [self.restoreTimer invalidate];
+    __weak PasteSession *me = self;
+    self.restoreTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *t) {
+        PasteSession *p = me;
+        if (!p || p.txId != tx) return;
+        NSPasteboard *gpb = NSPasteboard.generalPasteboard;
+        if (gpb.changeCount == p.expectedCount && p.savedValid) {
+            [gpb clearContents];
+            if (p.savedItems.count) {
+                NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray new];
+                for (NSUInteger i = 0; i < p.savedItems.count; i++) {
+                    NSPasteboardItem *src = p.savedItems[i], *c = [NSPasteboardItem new];
+                    for (NSPasteboardType uti in src.types) {
+                        NSData *d = [src dataForType:uti];
+                        if (d) [c setData:d forType:uti];
+                    }
+                    if (i == 0) {
+                        [c setString:@"" forType:@"org.nspasteboard.TransientType"];
+                        [c setString:@"" forType:@"org.nspasteboard.AutoGeneratedType"];
+                    }
+                    [restored addObject:c];
+                }
+                [gpb writeObjects:restored];
+            }
+        }
+        p.active = NO;
+        p.savedItems = nil;
+    }];
 }
 - (void)paste:(NSString *)s {
     [self cancelTimers];
     NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    if (!AXIsProcessTrusted() || IsSecureEventInputEnabled()) {
+    if (!AXIsProcessTrusted()) {
         self.active = NO;
         self.savedItems = nil;
         [self writeKeep:s];
-        note(@"copied to clipboard (paste unavailable)");
+        note(@"copied to clipboard (accessibility unavailable)");
         return;
     }
     if (!self.active) {
@@ -713,6 +760,8 @@ static void post_cmd_v(CGKeyCode v_code) {
     }
     uint64_t tx = ++self.txId;
     self.text = s;
+    self.posted = NO;
+    self.earlyRead = NO;
     self.consumed = NO;
     NSPasteboardItem *item = [NSPasteboardItem new];
     [item setDataProvider:self forTypes:@[ NSPasteboardTypeString ]];
@@ -740,38 +789,11 @@ static void post_cmd_v(CGKeyCode v_code) {
 - (void)pasteboard:(NSPasteboard *)pb item:(NSPasteboardItem *)item provideDataForType:(NSPasteboardType)type {
     if (![type isEqualToString:NSPasteboardTypeString]) return;
     [item setString:self.text ?: @"" forType:type];
+    if (!self.posted) { self.earlyRead = YES; return; }
     self.consumed = YES;
     [self.fallbackTimer invalidate];
     self.fallbackTimer = nil;
-    [self.restoreTimer invalidate];
-    uint64_t tx = self.txId;
-    __weak PasteSession *me = self;
-    self.restoreTimer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:NO block:^(NSTimer *t) {
-        PasteSession *p = me;
-        if (!p || p.txId != tx) return;
-        NSPasteboard *gpb = NSPasteboard.generalPasteboard;
-        if (gpb.changeCount == p.expectedCount && p.savedValid) {
-            [gpb clearContents];
-            if (p.savedItems.count) {
-                NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray new];
-                for (NSUInteger i = 0; i < p.savedItems.count; i++) {
-                    NSPasteboardItem *src = p.savedItems[i], *c = [NSPasteboardItem new];
-                    for (NSPasteboardType uti in src.types) {
-                        NSData *d = [src dataForType:uti];
-                        if (d) [c setData:d forType:uti];
-                    }
-                    if (i == 0) {
-                        [c setString:@"" forType:@"org.nspasteboard.TransientType"];
-                        [c setString:@"" forType:@"org.nspasteboard.AutoGeneratedType"];
-                    }
-                    [restored addObject:c];
-                }
-                [gpb writeObjects:restored];
-            }
-        }
-        p.active = NO;
-        p.savedItems = nil;
-    }];
+    [self scheduleRestore:self.txId delay:0.2];
 }
 @end
 static PasteSession *paster;

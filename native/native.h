@@ -2,7 +2,8 @@
 #import <AppKit/AppKit.h>
 
 /// Events for the Blood code. These values are in main.blood too.
-enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_CANCEL, EV_QUIT, EV_STT, EV_HTTP, EV_READY };
+enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_CANCEL, EV_QUIT, EV_STT, EV_HTTP, EV_READY, EV_FINISH };
+static const int64_t PASTE_EVENT_TAG = 0x61697573;
 void post(uint32_t kind, uint64_t ident);
 void note(NSString *line);
 

@@ -30,6 +30,7 @@ fn quiet(levels: [f32], limit: f32) -> bool {
 
 /// The loudest level held for 100 ms. A knock on the desk is louder than speech but shorter, and must not make speech look faint.
 fn held(levels: [f32]) -> f32 {
+    if levels.len() < HELD_FRAMES { return 0.0 }
     let top: f32 = 0.0
     for i in HELD_FRAMES..levels.len() + 1 {
         let low = levels[i - HELD_FRAMES]
@@ -142,7 +143,11 @@ test "a soft resumed syllable after a loud clause invalidates the draft" {
     assert spoke(v, draft_frame) && !paused(v)
 }
 
-test "quiet_tail detects 60 ms silence at release" {
+test "quiet_tail detects 60 ms silence at release and handles short buffers" {
+    let short3: Vec<f32> = [0.001, 0.001, 0.001]
+    assert quiet_tail(short3)
+    let short4: Vec<f32> = [0.1, 0.1, 0.1, 0.1]
+    assert !quiet_tail(short4)
     let v: Vec<f32> = Vec.filled(50, 0.1)
     assert !quiet_tail(v)
     v.push(0.001)

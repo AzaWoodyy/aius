@@ -142,7 +142,7 @@ fn normalize_spaces(s: str) -> str {
 
 fn is_filler(w: str) -> bool {
     w == "euh" || w == "heu" || w == "eum" || w == "um" || w == "uh"
-        || w == "hm" || w == "hmm" || w == "er" || w == "erm"
+        || w == "hm" || w == "hmm" || w == "hum" || w == "er" || w == "erm"
         || w == "bah" || w == "ben" || w == "beh" || w == "ah" || w == "oh"
 }
 
@@ -153,42 +153,28 @@ fn split_words(norm: str) -> Vec<str> {
     out
 }
 
-/// Strips leading filler words and punctuation so "Euh voici..." still matches "voici...".
-fn strip_leading_fillers(p: str) -> str {
-    let cur = p.clone()
-    loop {
-        let i: u64 = 0
-        while i < cur.len() {
-            let b = cur.byte(i)
-            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { i += 1 } else { break }
-        }
-        if i == 0 || !is_filler(cur[0..i]) { return cur }
-        while i < cur.len() {
-            let b = cur.byte(i)
-            if b == ' ' || b == ',' || b == '.' || b == ':' { i += 1 } else { break }
-        }
-        cur = cur[i..cur.len()].clone()
-    }
-}
-
-fn core_len(raw: str) -> u64 {
-    let total: u64 = 0
+/// Normalizes `raw`, dropping fillers and collapsing consecutive duplicate words.
+fn dedup_norm(raw: str) -> str {
+    let out = ""
     let prev = ""
     let count: u64 = 0
     for w in split_words(normalize_spaces(raw)) {
         if is_filler(w) || w == prev { continue }
-        if count > 0 { total += 1 }
-        total += w.len()
+        if count > 0 { out.push(" ") }
+        out.push(w)
         prev = w.clone()
         count += 1
     }
-    total
+    out
 }
+
+fn core_len(raw: str) -> u64 { dedup_norm(raw).len() }
 
 fn last_repair_end(raw: str) -> Option<u64> {
     let low = std.text.ascii_lower_str(raw)
     let markers: Vec<str> = [
         "enfin non", "en fait non", "non pardon", "non attends", "non excuse",
+        "euh non", "heu non", "ah non", "oh non", ", non,", ", non ",
         "ou plutôt", "ou plutot", "enfin plutôt", "enfin plutot", "je veux dire",
         "pardon,", "pardon ", "no sorry", "no, sorry", "actually no", "actually, no",
         "wait no", "wait, no", "sorry, i mean", "i mean,", "or rather",
@@ -210,9 +196,21 @@ fn starts_with_phrase(norm: str, phrase: str) -> bool {
     norm == phrase || (norm.starts_with(phrase) && norm.len() > phrase.len() && norm.byte(phrase.len()) == ' ')
 }
 
+fn contains_phrase(hay: str, phrase: str) -> bool {
+    let pos: u64 = 0
+    while (try hay.find_from(phrase, pos)).ok() is .Some(i) {
+        let end = i + phrase.len()
+        let left_ok = i == 0 || hay.byte(i - 1) == ' '
+        let right_ok = end == hay.len() || hay.byte(end) == ' '
+        if left_ok && right_ok { return true }
+        pos = i + 1
+    }
+    false
+}
+
 fn has_ai_prefix(text: str, raw: str) -> bool {
     let t = normalize_spaces(text)
-    let r = strip_leading_fillers(normalize_spaces(raw))
+    let r = dedup_norm(raw)
     let phrases: Vec<str> = [
         "bien sur", "voici", "je ne peux pas", "je suis desole", "desole",
         "en tant qu", "je suis un assistant", "je suis une ia", "je suis un modele",
@@ -225,7 +223,7 @@ fn has_ai_prefix(text: str, raw: str) -> bool {
         "how can i help", "the answer is", "def", "function", "import",
     ]
     for p in phrases {
-        if starts_with_phrase(t, p) && !starts_with_phrase(r, p) { return true }
+        if starts_with_phrase(t, p) && !contains_phrase(r, p) { return true }
     }
     false
 }
@@ -280,12 +278,25 @@ fn has_file_ext(low: str) -> bool {
         || low.ends_with(".pdf") || low.ends_with(".png") || low.ends_with(".m") || low.ends_with(".c") || low.ends_with(".h")
 }
 
-fn compact_digit_spaces(s: str) -> str {
+/// Joins only true thousands groups (`1 500`, `12 345 678`) so adjacent numbers (`80 443`) stay separate.
+fn compact_thousands_spaces(s: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < s.len() {
-        if s.byte(i) == ' ' && i > 0 && i + 1 < s.len() && is_ascii_digit(s.byte(i - 1)) && is_ascii_digit(s.byte(i + 1)) {
-            i += 1
+        if is_ascii_digit(s.byte(i)) {
+            let j = i
+            while j < s.len() && is_ascii_digit(s.byte(j)) { j += 1 }
+            let lead = j - i
+            out.push(s[i..j])
+            i = j
+            if lead >= 1 && lead <= 3 {
+                while i + 4 <= s.len() && s.byte(i) == ' '
+                    && is_ascii_digit(s.byte(i + 1)) && is_ascii_digit(s.byte(i + 2)) && is_ascii_digit(s.byte(i + 3))
+                    && (i + 4 == s.len() || !is_ascii_digit(s.byte(i + 4))) {
+                    out.push(s[i + 1..i + 4])
+                    i += 4
+                }
+            }
             continue
         }
         let d = std.text.decode_char(s, i)
@@ -302,7 +313,7 @@ fn critical_tokens_preserved(raw: str, text: str) -> bool {
     if active.is_empty() { return true }
 
     let text_low = std.text.ascii_lower_str(text)
-    let text_num = compact_digit_spaces(text_low)
+    let text_num = compact_thousands_spaces(text_low)
     let cur = ""
     let tokens: Vec<str> = []
     for c in active.chars() {
@@ -331,13 +342,16 @@ fn critical_tokens_preserved(raw: str, text: str) -> bool {
         }
     }
 
-    let active_num = compact_digit_spaces(active)
+    // Check individual digit runs in `active` (ignoring adjacent duplicate stutters like "8 8").
+    let prev_num = ""
     let i: u64 = 0
-    while i < active_num.len() {
-        if is_ascii_digit(active_num.byte(i)) {
+    while i < active.len() {
+        if is_ascii_digit(active.byte(i)) {
             let j = i
-            while j < active_num.len() && is_ascii_digit(active_num.byte(j)) { j += 1 }
-            if !text_num.contains(active_num[i..j]) { return false }
+            while j < active.len() && is_ascii_digit(active.byte(j)) { j += 1 }
+            let num = active[i..j]
+            if num != prev_num && !text_num.contains(num) { return false }
+            prev_num = num.clone()
             i = j
         } else { i += 1 }
     }
@@ -396,6 +410,18 @@ test "accepts a finished answer, strips echoed <dictee>, and allows filler-prefi
 
     let desole = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Désolé, je serai en retard."}}]}"#
     assert check(200, desole, "Euh bah désolé je serai en retard") == .Ok("Désolé, je serai en retard.")
+
+    let reply_of: fn(str) -> str = { msg =>
+        std.json.encode(Reply { choices: [Choice { finish_reason: "stop", message: Message { role: "assistant", content: msg.clone() } }] })
+    }
+    assert check(200, reply_of("Je ne peux pas venir demain."), "Je je ne peux pas venir demain.") == .Ok("Je ne peux pas venir demain.")
+    assert check(200, reply_of("Voici le lien."), "Hum, voici le lien.") == .Ok("Voici le lien.")
+    assert check(200, reply_of("Voici le document."), "Envoie ça, enfin non, voici le document.") == .Ok("Voici le document.")
+    assert check(200, reply_of("Les ports 80, 443 et 8080."), "Les ports 80 443 et 8080.") == .Ok("Les ports 80, 443 et 8080.")
+    assert check(200, reply_of("À 8 heures."), "À 8 8 heures.") == .Ok("À 8 heures.")
+    assert check(200, reply_of("À 6h."), "À 5h, euh non, 6h.") == .Ok("À 6h.")
+    assert check(200, reply_of("Cela coûte 1 500 euros."), "Cela coûte 1500 euros.") == .Ok("Cela coûte 1 500 euros.")
+    assert check(200, reply_of("Cela coûte 1500 euros."), "Cela coûte 1 500 euros.") == .Ok("Cela coûte 1500 euros.")
 }
 
 test "refuses errors, hijacked answers, translations, silent drops, and lost critical tokens" {

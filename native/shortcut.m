@@ -93,6 +93,7 @@ static void release(void) {
 static const int GLOBE = 179; // a key press macOS adds when fn goes up
 // A release carries how long the keys were down, timed by the keyboard and not by a busy main thread.
 static void on_key(NSEvent *e) {
+    if (e.CGEvent && CGEventGetIntegerValueField(e.CGEvent, kCGEventSourceUserData) == PASTE_EVENT_TAG) return;
     if (e.type == NSEventTypeKeyDown) {
         if (e.keyCode == GLOBE) return;
         if (e.keyCode == kVK_Escape) post(EV_CANCEL, 0);

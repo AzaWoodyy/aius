@@ -22,7 +22,7 @@ extern service Mac {
     fn audio_ms() -> u64 = "mac_audio_ms"
     fn levels(from_ms: u64, mut out: [f32]) -> u64 = "mac_levels"
     fn stt_load(path: [u8]) = "mac_stt_load"
-    fn stt(ident: u64, from_ms: u64, to_ms: u64, verbatim: bool) = "mac_stt"
+    fn stt(ident: u64, from_ms: u64, to_ms: u64) = "mac_stt"
     fn stt_drop(ident: u64) = "mac_stt_drop"
     fn key(name: [u8], url: [u8]) = "mac_key"
     fn has_key(name: [u8]) -> bool = "mac_has_key"
@@ -40,6 +40,7 @@ const QUIT: u32 = 4
 const STT: u32 = 5
 const HTTP: u32 = 6
 const READY: u32 = 7
+const FINISH: u32 = 8
 
 const HIDDEN: u32 = 0
 const LISTENING: u32 = 1
@@ -172,7 +173,7 @@ fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
     a.draft = Piece { job: a.jobs }
     a.draft_ms = to_ms
     a.jobs += 1
-    Mac.stt(a.session * SLOTS + a.draft.job, a.piece_ms, to_ms, a.providers.len() > 0)
+    Mac.stt(a.session * SLOTS + a.draft.job, a.piece_ms, to_ms)
 }
 
 fn App.drop_draft(mut a: App) needs { Mac } {
@@ -323,6 +324,8 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         // 0 is Escape. 1 is another shortcut, which must not discard a dictation that already ended.
         Mac.log("cancelled")
         a.idle(HIDDEN)
+    } else if kind == FINISH && a.state == .Listening {
+        a.finish()
     } else if kind == STT {
         let text = take_text(ident)
         if ident / SLOTS != a.session { return }
