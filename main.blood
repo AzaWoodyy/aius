@@ -1,5 +1,5 @@
-/// Dicte: hold ⌃⌥, speak, release, and the cleaned text is pasted.
-namespace dicte
+/// Aius: hold ⌃⌥, speak, release, and the cleaned text is pasted.
+namespace aius
 
 /// `native/mac.m`. Results arrive as events from `next` and are read with `take`.
 extern service Mac {
@@ -248,7 +248,7 @@ pub fn main() -> u8 {
         let ready: Vec<clean.Provider> = []
         for p in clean.providers() { if Mac.key(p.name) { ready.push(p.clone()) } }
         let home = std.sys.Env.var("HOME") ?? ""
-        Mac.stt_load(std.sys.Env.var("DICTE_MODEL") ?? "$home/Library/Application Support/Dicte/model.gguf")
+        Mac.stt_load(std.sys.Env.var("AIUS_MODEL") ?? "$home/Library/Application Support/Aius/model.gguf")
         let a = App { offline, providers: ready }
         let loaded = false
         loop {

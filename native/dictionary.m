@@ -1,7 +1,7 @@
 // The dictionary window: an editable view of mots.txt, saved at every change.
 #include "native.h"
 
-NSString *words_path(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Dicte/mots.txt"]; }
+NSString *words_path(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Aius/mots.txt"]; }
 
 @interface Dictionary : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate>
 @end
@@ -113,7 +113,7 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
         window.delegate = self;
         window.minSize = NSMakeSize(360, 240);
         NSView *v = window.contentView;
-        NSTextField *help = [NSTextField wrappingLabelWithString:@"Ajoute tes noms propres et tes mots techniques. À droite, note ce que Dicte écrit à la place, séparé par des virgules."];
+        NSTextField *help = [NSTextField wrappingLabelWithString:@"Ajoute tes noms propres et tes mots techniques. À droite, note ce qu’Aius écrit à la place, séparé par des virgules."];
         help.textColor = NSColor.secondaryLabelColor;
         help.frame = NSMakeRect(20, 306, 420, 36);
         help.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;

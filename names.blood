@@ -1,6 +1,6 @@
 /// The user's own names. One line of `mots.txt` is a name, or a name and what is heard instead
 /// of it: `Handy = Andy, Andi`.
-namespace dicte.names
+namespace aius.names
 
 pub struct Name { pub name: str, pub heard: Vec<str> }
 

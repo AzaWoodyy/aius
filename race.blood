@@ -1,5 +1,5 @@
 /// Decides when to ask the backup provider and when to give up, from elapsed time alone.
-namespace dicte.race
+namespace aius.race
 
 /// A healthy provider answers in 0.2 to 0.5 s, so silence past this point gets a second request.
 const HEDGE_MS: u64 = 700

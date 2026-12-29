@@ -41,7 +41,7 @@ static void append(NSString *path, NSString *line) {
 void mac_log(const uint8_t *p, size_t n) {
     NSDateFormatter *f = [NSDateFormatter new];
     f.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
-    append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Dicte/dicte.log"],
+    append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Aius/aius.log"],
            [NSString stringWithFormat:@"%@ %@", [f stringFromDate:NSDate.date], str(p, n)]);
 }
 // The user's own words, one per line, in a file they can edit.
@@ -52,7 +52,7 @@ size_t mac_words(uint8_t *out, size_t cap) {
     return d.length;
 }
 void mac_history(const uint8_t *p, size_t n) {
-    append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Dicte/history.jsonl"], str(p, n));
+    append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Aius/history.jsonl"], str(p, n));
 }
 
 // ---- microphone: a sink node hands over each hardware buffer, so nothing is still in flight on release ----
@@ -252,7 +252,7 @@ static NSMutableURLRequest *request(NSString *url, NSString *key) {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
     [r setValue:[@"Bearer " stringByAppendingString:keys[key] ?: @""] forHTTPHeaderField:@"Authorization"];
     [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-    [r setValue:@"dicte/0.1" forHTTPHeaderField:@"User-Agent"];
+    [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
     return r;
 }
 // Opens the connection while the user speaks, so the real request skips the TLS handshake.
@@ -365,7 +365,7 @@ void mac_init(bool ui) {
     statuses = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
     samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
-    stt_queue = dispatch_queue_create("dicte.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    stt_queue = dispatch_queue_create("aius.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     c.timeoutIntervalForRequest = 15;
     web = [NSURLSession sessionWithConfiguration:c];
@@ -386,9 +386,9 @@ void mac_init(bool ui) {
     NSApp.mainMenu = bar;
     menu_target = [Menu new];
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    item.button.image = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Dicte"];
+    item.button.image = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Aius"];
     NSMenu *m = [NSMenu new];
-    [m addItemWithTitle:@"Dicte : maintiens ⌃⌥ et parle" action:nil keyEquivalent:@""];
+    [m addItemWithTitle:@"Aius : maintiens ⌃⌥ et parle" action:nil keyEquivalent:@""];
     [m addItemWithTitle:@"Dictionnaire…" action:@selector(dictionary) keyEquivalent:@""].target = menu_target;
     NSMenu *waves = [NSMenu new];
     for (NSString *name in @[ @"Soie", @"Points" ]) {

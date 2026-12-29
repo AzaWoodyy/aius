@@ -1,5 +1,5 @@
 /// The cleanup request: what is sent to a language model and what is accepted back.
-namespace dicte.clean
+namespace aius.clean
 
 pub struct Provider { pub name: str, pub url: str, pub model: str }
 

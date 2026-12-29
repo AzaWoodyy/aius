@@ -1,5 +1,5 @@
 /// Finds pauses in a dictation, so finished phrases are transcribed while the user still speaks.
-namespace dicte.cut
+namespace aius.cut
 
 /// One level covers this many milliseconds.
 pub const FRAME_MS: u64 = 20
