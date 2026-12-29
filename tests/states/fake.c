@@ -3,6 +3,8 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdbool.h>
+// ONE_KEY keeps only the relay key.
+// HEARD=grows adds a word to every transcription after the first.
 // HOLD, TAPS, CLEAN and SCRIPT ("t:kind:ident ...") come from the environment.
 static uint64_t now = 1000, start; static bool open_; static char *script; static uint64_t stt_id, http_id; static bool has_stt, has_http; static uint64_t stt_at, http_at; static bool ready;
 static void say(const char *s) { printf("%s ", s); }
@@ -15,19 +17,20 @@ uint64_t mac_audio_ms(void) { return now - start; }
 // QUIET lists silences and SOFT faint sounds, "from-to ...", in ms since the dictation started.
 static bool in(const char *name, uint64_t ms) { const char *q = getenv(name); unsigned long long a, b; int used; while (q && sscanf(q, " %llu-%llu%n", &a, &b, &used) == 2) { if (ms >= a && ms < b) return true; q += used; } return false; }
 size_t mac_levels(uint64_t from, float *o, size_t cap) { if (now <= start || now - start <= from) return 0; size_t n = (now - start - from) / 20; for (size_t i = 0; i < n && i < cap; i++) o[i] = in("SOFT", from + i * 20) ? 0.005f : in("QUIET", from + i * 20) ? 0.001f : 0.1f; return n < cap ? n : cap; }
-void mac_stt_load(const uint8_t *p, size_t n) {}
+void mac_stt_load(const uint8_t *p, size_t n) {} void mac_stt_wake(void) {}
 void mac_stt(uint64_t id, uint64_t a, uint64_t b) { printf("stt(%llu ms) ", b - a); has_stt = true; stt_id = id; stt_at = now + 100; }
 void mac_stt_drop(uint64_t id) { say("drop"); if (has_stt && stt_id == id) has_stt = false; }
-void mac_key(const uint8_t *p, size_t n, const uint8_t *u, size_t un) {} bool mac_has_key(const uint8_t *p, size_t n) { return true; }
+void mac_key(const uint8_t *p, size_t n, const uint8_t *u, size_t un) {} bool mac_has_key(const uint8_t *p, size_t n) { return !getenv("ONE_KEY") || *p == 'a'; }
 void mac_prewarm(const uint8_t *u, size_t un) {}
 void mac_cancel(uint64_t id) { if (has_http && http_id == id) has_http = false; }
 void mac_post(uint64_t id, const uint8_t *u, size_t un, const uint8_t *k, size_t kn, const uint8_t *b, size_t bn) { say("ask"); has_http = true; http_id = id; http_at = now + 200; }
-int32_t mac_status(uint64_t id) { return 200; }
-size_t mac_take(uint64_t id, uint8_t *o, size_t cap) { const char *t = id % 1000000 >= 900000 ? "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Brut dit.\"}}]}" : "euh brut dit"; memcpy(o, t, strlen(t)); return strlen(t); }
+int32_t mac_status(uint64_t id) { return getenv("EARLY_FAILS") && id % 1000000 >= 950000 ? 503 : 200; }
+size_t mac_take(uint64_t id, uint8_t *o, size_t cap) { const char *t = id % 1000000 >= 900000 ? "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Brut dit.\"}}]}" : getenv("HEARD") && id % 1000000 ? "euh brut dit bien" : "euh brut dit"; memcpy(o, t, strlen(t)); return strlen(t); }
 void mac_paste(const uint8_t *p, size_t n) { printf("paste(%.*s) ", (int)n, p); }
 void mac_overlay(uint32_t s) { say((const char *[]){"hide", "LISTEN", "CLEAN", "BLOCKED", "done", "MISSING", "LOAD"}[s]); }
 static uint64_t probed_session;
-void mac_caret_probe(uint64_t s) { probed_session = s; }
+void mac_caret_probe(uint64_t s, bool text) { probed_session = s; }
+void mac_caret_settle(uint64_t s) {}
 bool mac_caret_secure(uint64_t s) { const char *v = getenv("CARET_SECURE"); return s == probed_session && v && *v == '1'; }
 uint32_t mac_caret_kind(uint64_t s) { const char *k = getenv("CARET_KIND"); return (s == probed_session && k && *k) ? (uint32_t)atoi(k) : 0; }
 static size_t env_copy(uint64_t s, const char *name, uint8_t *o, size_t cap) { if (s != probed_session) return 0; const char *v = getenv(name); if (!v) return 0; size_t n = strlen(v); if (n > cap) n = cap; memcpy(o, v, n); return n; }
