@@ -103,6 +103,7 @@ typedef struct {
     uint32_t bundle_kind;
     uint32_t kind;
     bool ready;
+    bool secure_known;
     bool secure;
     uint8_t before[CARET_BUF_CAP];
     size_t before_len;
@@ -130,7 +131,19 @@ static NSString *ax_string_for_range(AXUIElementRef el, NSInteger loc, NSInteger
     return out;
 }
 
-static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_bundle) {
+static void publish_secure(uint64_t session, bool sec, dispatch_semaphore_t sem) {
+    bool wake = false;
+    os_unfair_lock_lock(&caret_lock);
+    if (caret_cache.session == session && !caret_cache.secure_known) {
+        caret_cache.secure = sec;
+        caret_cache.secure_known = true;
+        wake = true;
+    }
+    os_unfair_lock_unlock(&caret_lock);
+    if (wake && sem) dispatch_semaphore_signal(sem);
+}
+
+static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_bundle, dispatch_semaphore_t sem) {
     os_unfair_lock_lock(&caret_lock);
     bool stale = (caret_cache.session != session);
     os_unfair_lock_unlock(&caret_lock);
@@ -140,17 +153,19 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     static dispatch_once_t ax_timeout_once;
     dispatch_once(&ax_timeout_once, ^{ AXUIElementSetMessagingTimeout(sys, CARET_AX_TIMEOUT); });
     CFTypeRef focused = NULL;
-    if (AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused) != kAXErrorSuccess || !focused) {
-        CFRelease(sys);
+    AXError ferr = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused);
+    CFRelease(sys);
+    if (ferr != kAXErrorSuccess || !focused) {
+        publish_secure(session, ferr == kAXErrorCannotComplete, sem);
         return;
     }
-    CFRelease(sys);
 
     AXUIElementRef el = (AXUIElementRef)focused;
     pid_t ax_pid = 0;
     AXUIElementGetPid(el, &ax_pid);
     if (ax_pid == getpid()) {
         CFRelease(focused);
+        publish_secure(session, false, sem);
         return;
     }
     AXUIElementSetMessagingTimeout(el, CARET_AX_TIMEOUT);
@@ -163,6 +178,7 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     if (err != kAXErrorSuccess || !values || CFGetTypeID(values) != CFArrayGetTypeID() || CFArrayGetCount(values) != 3) {
         if (values) CFRelease(values);
         CFRelease(focused);
+        publish_secure(session, err == kAXErrorCannotComplete, sem);
         return;
     }
 
@@ -173,6 +189,8 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
         subrole = [(__bridge NSString *)sub copy];
         if (CFEqual(sub, kAXSecureTextFieldSubrole)) secure = true;
     }
+    // Publish secure status immediately before slower surrounding-text AX queries.
+    publish_secure(session, secure, sem);
 
     NSString *effective_bundle = front_bundle;
     if (ax_pid > 0 && ax_pid != front_pid) {
@@ -263,10 +281,10 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
 
     os_unfair_lock_lock(&caret_lock);
     if (caret_cache.session == session) {
+        bool sec = caret_cache.secure || secure;
         caret_cache.kind = kind;
-        caret_cache.secure = secure;
-        caret_cache.before_len = secure ? 0 : copy_utf8_capped(before, caret_cache.before, CARET_BUF_CAP, true);
-        caret_cache.after_len = secure ? 0 : copy_utf8_capped(after, caret_cache.after, CARET_BUF_CAP, false);
+        caret_cache.before_len = sec ? 0 : copy_utf8_capped(before, caret_cache.before, CARET_BUF_CAP, true);
+        caret_cache.after_len = sec ? 0 : copy_utf8_capped(after, caret_cache.after, CARET_BUF_CAP, false);
         caret_cache.ready = true;
     }
     os_unfair_lock_unlock(&caret_lock);
@@ -287,6 +305,7 @@ void mac_caret_probe(uint64_t session) {
     caret_cache.bundle_kind = bkind;
     caret_cache.kind = bkind;
     caret_cache.ready = !should_probe;
+    caret_cache.secure_known = !should_probe;
     caret_cache.secure = sec;
     caret_cache.before_len = 0;
     caret_cache.after_len = 0;
@@ -296,11 +315,11 @@ void mac_caret_probe(uint64_t session) {
     if (!should_probe) return;
     if (!caret_queue) caret_queue = dispatch_queue_create("aius.caret", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     dispatch_async(caret_queue, ^{
-        @autoreleasepool { run_caret_probe(session, pid, bundle); }
+        @autoreleasepool { run_caret_probe(session, pid, bundle, sem); }
+        publish_secure(session, false, sem);
         os_unfair_lock_lock(&caret_lock);
         if (caret_cache.session == session) caret_cache.ready = true;
         os_unfair_lock_unlock(&caret_lock);
-        dispatch_semaphore_signal(sem);
     });
 }
 
@@ -308,7 +327,7 @@ bool caret_last_secure(void) {
     if (IsSecureEventInputEnabled()) return true;
     pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     os_unfair_lock_lock(&caret_lock);
-    bool sec = (caret_cache.front_pid == pid && caret_cache.secure);
+    bool sec = (caret_cache.front_pid == pid && (!caret_cache.secure_known || caret_cache.secure));
     os_unfair_lock_unlock(&caret_lock);
     return sec;
 }
@@ -321,7 +340,7 @@ bool mac_caret_secure(uint64_t session) {
         os_unfair_lock_unlock(&caret_lock);
         return false;
     }
-    if (caret_cache.ready) {
+    if (caret_cache.secure_known) {
         bool sec = caret_cache.secure;
         os_unfair_lock_unlock(&caret_lock);
         return sec;
@@ -334,7 +353,15 @@ bool mac_caret_secure(uint64_t session) {
     }
 
     os_unfair_lock_lock(&caret_lock);
-    bool sec = (caret_cache.session == session) ? (caret_cache.ready ? caret_cache.secure : true) : false;
+    bool sec = false;
+    if (caret_cache.session == session) {
+        if (!caret_cache.secure_known) {
+            // Latch fail-private on timeout so neither cleanup nor history leaks a slow password field.
+            caret_cache.secure = true;
+            caret_cache.secure_known = true;
+        }
+        sec = caret_cache.secure;
+    }
     os_unfair_lock_unlock(&caret_lock);
     return sec;
 }
