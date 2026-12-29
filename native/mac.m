@@ -238,6 +238,7 @@ enum { VAD_FRAME = 320, VAD_MAX_FRAMES = 45000, VAD_FLOOR_WIN = 50 };
 typedef struct { float b0, b1, b2, a1, a2, z1, z2; } Biquad;
 static Biquad vad_hp1, vad_hp2, vad_fric;
 static float vad_levels[VAD_MAX_FRAMES];
+static float vad_raw[VAD_MAX_FRAMES];
 static uint64_t vad_frames;
 static float vad_floor_ring[VAD_FLOOR_WIN];
 static uint64_t vad_floor_n;
@@ -386,11 +387,12 @@ static void pcm_reclaim_locked(void) {
     }
 }
 
+enum { CONV_NEED_MORE = 0x4D4F5245 };
 typedef struct { const float *ptr; UInt32 rem; } ConvFeed;
 static OSStatus conv_input_cb(AudioConverterRef c, UInt32 *ioPackets, AudioBufferList *ioData, AudioStreamPacketDescription **outDesc, void *u) {
     (void)c; (void)outDesc;
     ConvFeed *f = (ConvFeed *)u;
-    if (f->rem == 0) { *ioPackets = 0; return noErr; }
+    if (f->rem == 0) { *ioPackets = 0; return CONV_NEED_MORE; }
     UInt32 take = MIN(*ioPackets, f->rem);
     ioData->mNumberBuffers = 1;
     ioData->mBuffers[0].mNumberChannels = 1;
@@ -434,12 +436,12 @@ static void feed_resampler_locked(const float *in, size_t n) {
     }
     if (!rs_conv) return;
     ConvFeed feed = {in, (UInt32)n};
-    while (feed.rem > 0) {
+    for (;;) {
         UInt32 out_frames = 4096;
         AudioBufferList abl = {.mNumberBuffers = 1, .mBuffers = {{.mNumberChannels = 1, .mDataByteSize = sizeof(rs_tmp), .mData = rs_tmp}}};
         OSStatus st = AudioConverterFillComplexBuffer(rs_conv, conv_input_cb, &feed, &out_frames, &abl, NULL);
         if (out_frames > 0) pcm_append_locked(rs_tmp, out_frames);
-        if (st != noErr || out_frames == 0) break;
+        if (st == CONV_NEED_MORE || st != noErr || out_frames == 0) break;
     }
 }
 
@@ -495,21 +497,30 @@ static void vad_advance_locked(void) {
         vDSP_rmsqv(hp, 1, &e_hp, VAD_FRAME);
         vDSP_rmsqv(fr, 1, &e_fr, VAD_FRAME);
         float e = fmaxf(e_hp, e_fr);
+        vad_raw[vad_frames] = e;
+        float floor_min = 0.0012f;
+        if (vad_floor_n > 0) {
+            uint64_t m = vad_floor_n < VAD_FLOOR_WIN ? vad_floor_n : VAD_FLOOR_WIN;
+            floor_min = vad_floor_ring[0];
+            for (uint64_t k = 1; k < m; k++) if (vad_floor_ring[k] < floor_min) floor_min = vad_floor_ring[k];
+        }
         vad_floor_ring[vad_floor_n % VAD_FLOOR_WIN] = e;
         vad_floor_n++;
-        uint64_t m = vad_floor_n < VAD_FLOOR_WIN ? vad_floor_n : VAD_FLOOR_WIN;
-        float floor_min = vad_floor_ring[0];
-        for (uint64_t k = 1; k < m; k++) if (vad_floor_ring[k] < floor_min) floor_min = vad_floor_ring[k];
-        float thresh = fmaxf(0.0008f, floor_min * 2.5f);
+        float eff_floor = fminf(floor_min, 0.0025f);
+        float thresh = fmaxf(0.0015f, eff_floor * 2.5f);
         float level = 0.0f;
         if (e > thresh) {
             vad_consec++;
-            // Debounce isolated 20 ms desk/keyboard clicks; lift confirmed quiet speech cleanly above cut.SILENCE (0.003).
-            if (vad_consec >= 2) level = fmaxf(e, 0.0045f);
-            else level = fminf(e, 0.002f);
+            if (e >= 0.003f) {
+                // Debounce isolated 20 ms desk/keyboard clicks; pass normal speech from frame 2 on.
+                level = vad_consec >= 2 ? e : fminf(e, 0.002f);
+            } else {
+                // Require 100 ms (5 frames) of sustained quiet speech before lifting above cut.SILENCE (0.003).
+                level = vad_consec >= 5 ? 0.0045f : e;
+            }
         } else {
             vad_consec = 0;
-            level = fminf(fmaxf(0.0f, e - floor_min), 0.002f);
+            level = fminf(fmaxf(0.0f, e - eff_floor), 0.002f);
         }
         vad_levels[vad_frames++] = level;
     }
@@ -599,11 +610,15 @@ NSString *audio_preferred_uid(void) {
 }
 
 static void mic_destroy(void);
+static void mic_prewarm_if_ready(void);
 
 void audio_set_preferred_uid(NSString *uid) {
     if (uid.length) [NSUserDefaults.standardUserDefaults setObject:uid forKey:MIC_PREF];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:MIC_PREF];
-    if (!mic_active) mic_destroy();
+    if (!mic_active) {
+        mic_destroy();
+        mic_prewarm_if_ready();
+    }
 }
 
 static AudioDeviceID find_input_by_uid(NSString *target) {
@@ -868,7 +883,17 @@ static bool mic_prepare(AudioDeviceID dev) {
     return true;
 }
 
-static bool mic_auth_ok;
+static bool mic_auth_ok, ui_running;
+static void mic_prewarm_if_ready(void) {
+    if (!ui_running || mic_active || hal_proc) return;
+    if (!mic_auth_ok) {
+        mic_auth_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+        if (!mic_auth_ok) return;
+    }
+    AudioDeviceID dev = pick_input_device();
+    if (dev == kAudioObjectUnknown || is_bt_transport(device_transport(dev))) return;
+    mic_prepare(dev);
+}
 bool mac_audio_start(void) {
     if (!mic_auth_ok) {
         mic_auth_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
@@ -1091,7 +1116,7 @@ static int find_quiet_split(const float *pcm, int n) {
     return best_i;
 }
 
-static bool model_ready_flag, model_seen_flag, model_reloading_flag, ui_running;
+static bool model_ready_flag, model_seen_flag, model_reloading_flag;
 static NSDictionary *model_failed_meta;
 
 static NSString *run_stt_inner(const float *pcm, int n, int depth) {
@@ -1230,18 +1255,18 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     vad_advance_locked();
     uint64_t from = from_ms * PCM_RATE / 1000;
     uint64_t to = MIN(to_ms * PCM_RATE / 1000, pcm_len);
-    // Trim leading/trailing dead silence while keeping 120 ms (6 frames) padding on each side to protect onset/offset consonants.
+    // Trim leading/trailing dead silence on raw band-limited energy while keeping 160 ms (8 frames) padding on each side.
     uint64_t f0 = from / VAD_FRAME;
     uint64_t f1 = MIN((to + VAD_FRAME - 1) / VAD_FRAME, vad_frames);
     uint64_t first_sp = f1, last_sp = f0;
     for (uint64_t f = f0; f < f1; f++) {
-        if (vad_levels[f] > 0.003f) {
+        if (vad_raw[f] > 0.0015f) {
             if (first_sp == f1) first_sp = f;
             last_sp = f + 1;
         }
     }
     if (first_sp < f1 && last_sp > first_sp) {
-        uint64_t pad = 6;
+        uint64_t pad = 8;
         uint64_t trim_f0 = first_sp > f0 + pad ? first_sp - pad : f0;
         uint64_t trim_f1 = last_sp + pad < f1 ? last_sp + pad : f1;
         uint64_t t_from = MAX(from, trim_f0 * VAD_FRAME);
@@ -1819,7 +1844,10 @@ static void install_lifecycle_handlers(bool ui) {
     AudioObjectPropertyAddress def_addr = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &def_addr, dispatch_get_main_queue(), ^(UInt32 n, const AudioObjectPropertyAddress *a) {
         (void)n; (void)a;
-        if (!mic_active) mic_destroy();
+        if (!mic_active) {
+            mic_destroy();
+            mic_prewarm_if_ready();
+        }
     });
     CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, on_input_source_changed,
                                     kTISNotifySelectedKeyboardInputSourceChanged, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
@@ -1834,7 +1862,10 @@ static void install_lifecycle_handlers(bool ui) {
     [ws addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
         shortcut_reset();
-        if (!mic_active) mic_close();
+        if (!mic_active) {
+            mic_close();
+            mic_prewarm_if_ready();
+        }
     }];
     [ws addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
@@ -1894,6 +1925,7 @@ void mac_init(bool ui) {
     m.delegate = menu_target;
     item.menu = m;
     status_refresh();
+    mic_prewarm_if_ready();
 }
 
 // Waits up to `ms` for the next event while the interface keeps running (`ms == 0` waits indefinitely without polling).

@@ -7,6 +7,7 @@ const HEDGE_MIN_MS: u64 = 220
 const HEDGE_MAX_MS: u64 = 600
 const BREAKER_FAILS: u64 = 2
 const BREAKER_COOLDOWN_MS: u64 = 30_000
+const SLOW_FAIL_MS: u64 = 600
 
 @derive(Copy)
 pub struct Race { pub asked: u64 = 0, pub failed: u64 = 0 }
@@ -32,6 +33,20 @@ pub fn record_fail(h: Health, now: u64, transport: bool) -> Health {
     let fails = h.consec_fail + 1
     let until = if fails >= BREAKER_FAILS { now + BREAKER_COOLDOWN_MS } else { h.open_until }
     Health { ewma_ms: h.ewma_ms, consec_fail: fails, open_until: until }
+}
+
+/// Accounts for an unanswered provider cancelled when a backup won or the race gave up.
+pub fn record_slow(h: Health, now: u64, elapsed: u64, timed_out: bool) -> Health {
+    let stall = timed_out || elapsed >= SLOW_FAIL_MS
+    let ewma = if h.ewma_ms == 0 {
+        if stall { std.num.max(50, elapsed) } else { 0 }
+    } else if elapsed > h.ewma_ms {
+        (h.ewma_ms * 3 + elapsed) / 4
+    } else {
+        h.ewma_ms
+    }
+    let next = Health { ewma_ms: ewma, consec_fail: h.consec_fail, open_until: h.open_until }
+    if stall { record_fail(next, now, true) } else { next }
 }
 
 pub fn is_open(h: Health, now: u64) -> bool { h.open_until > 0 && now < h.open_until }
@@ -104,4 +119,15 @@ test "adaptive hedge clamps EWMA and circuit breaker trips only on transport fai
     assert is_open(t2, 31_999) && !is_open(t2, 32_000)
     let rec = record_ok(t2, 220)
     assert !is_open(rec, 32_100) && rec.consec_fail == 0
+
+    // Cancelling a just-hedged backup does not lower its EWMA or open its breaker.
+    let fast = record_ok(Health {}, 260)
+    let kept = record_slow(fast, 1000, 40, false)
+    assert kept.ewma_ms == 260 && kept.consec_fail == 0 && !is_open(kept, 1000)
+
+    // Repeated stalls raise EWMA and open the circuit breaker.
+    let s1 = record_slow(fast, 1000, 700, false)
+    assert s1.ewma_ms > 260 && s1.consec_fail == 1 && !is_open(s1, 1000)
+    let s2 = record_slow(s1, 2000, 900, false)
+    assert s2.ewma_ms > s1.ewma_ms && is_open(s2, 2000)
 }

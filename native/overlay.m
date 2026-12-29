@@ -264,6 +264,11 @@ static void overlay_frame(double t) {
         memset(px_buf, 0, (size_t)(cols * rows) * sizeof *px_buf);
         (dots ? draw_dots : draw_silk)(w, px_buf, cols, rows, (float)scale, still);
         IOSurfaceRef s = surfs[surf_idx];
+        if (IOSurfaceIsInUse(s)) {
+            surf_idx ^= 1;
+            s = surfs[surf_idx];
+            if (IOSurfaceIsInUse(s)) return;
+        }
         surf_idx ^= 1;
         IOSurfaceLock(s, 0, NULL);
         uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(s);

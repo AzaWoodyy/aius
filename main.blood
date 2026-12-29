@@ -116,6 +116,7 @@ struct App {
     raw_at: u64 = 0
     race: race.Race = race.Race {}
     asked_at: Vec<u64> = []
+    slot_done: Vec<bool> = []
     health: Map<str, race.Health> = Map.new<str, race.Health>()
     hedge_ms: u64 = race.HEDGE_MS
     /// Reusable FFI scratch buffers so listening/transcribing avoid per-tick heap allocations.
@@ -289,6 +290,7 @@ fn App.start(mut a: App) needs { Mac } {
     a.jobs = 0
     a.race = race.Race {}
     a.asked_at = []
+    a.slot_done = []
     a.refresh_names()
     if !a.offline {
         Mac.active(true)
@@ -397,6 +399,7 @@ fn App.advance(mut a: App) needs { Mac } {
             let chosen = names.select(a.raw, a.names, MAX_PROMPT_NAMES)
             Mac.send(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p.url, p.name, clean.request(p.model, names.prompt(chosen), a.raw))
             a.asked_at.push(Mac.now())
+            a.slot_done.push(false)
             a.race.asked += 1
         }
     }
@@ -407,6 +410,7 @@ fn App.answered(mut a: App, ident: u64) needs { Mac } {
     let body = a.take_text(ident)
     if ident / SLOTS != a.session || a.state != .Cleaning { return }
     let slot = ident % SLOTS - PROVIDER_SLOT
+    if slot < a.slot_done.len() { a.slot_done[slot] = true }
     let name = a.providers[slot].name.clone()
     let now = Mac.now()
     let prev = a.health_of(name)
@@ -437,8 +441,17 @@ fn App.fit_paste(mut a: App, text: str) -> str needs { Mac } {
 }
 
 fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
-    a.cancel_requests()
     let done = Mac.now()
+    let gave_up = by == "brut"
+    for i in 0..a.race.asked {
+        if i < a.slot_done.len() && !a.slot_done[i] && i < a.providers.len() {
+            let name = a.providers[i].name.clone()
+            let start_at = if i < a.asked_at.len() { a.asked_at[i] } else { a.raw_at }
+            let elapsed = if done > start_at { done - start_at } else { 0 }
+            a.health.insert(name.clone(), race.record_slow(a.health_of(name), done, elapsed, gave_up))
+        }
+    }
+    a.cancel_requests()
     let e = Entry {
         at: Mac.date(), raw: a.raw.clone(), clean: text.clone(), by: by.clone(), audio_ms: a.audio_ms
         stt_ms: a.raw_at - a.released, clean_ms: done - a.raw_at
