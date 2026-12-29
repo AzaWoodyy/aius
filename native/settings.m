@@ -1234,10 +1234,6 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
     [window makeKeyAndOrderFront:nil];
     [NSApp activate];
 }
-- (void)refresh_live {
-    if (current == PAGE_GENERAL && caps.recording) [self refresh_missing];
-    else [self refresh];
-}
 @end
 
 static Settings *settings;
@@ -1246,7 +1242,7 @@ void settings_open(NSInteger n) {
     [settings open:n];
 }
 void settings_refresh(void) {
-    if (settings) [settings refresh_live];
+    if (settings) [settings refresh_missing];
 }
 
 // ---- first-run Welcome window (shown only when a prerequisite is missing) ----

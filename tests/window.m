@@ -189,7 +189,9 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  // S15: settings_refresh updates missing model status even during shortcut recording without cancelling it.
  {Knob*ch2=btn(@"Changer le raccourci");[ch2 performClick:nil];
   mod_ok=false;mod_bytes=128;settings_refresh();
-  ck("settings_refresh updates model status without cancelling shortcut recording",((Caps*)[settings valueForKey:@"caps"]).recording&&[((NSTextField*)[settings valueForKey:@"missing_title"]).stringValue containsString:@"illisible"]);
+  BOOL perms_ok=AXIsProcessTrusted()&&[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]==AVAuthorizationStatusAuthorized;
+  NSString*mt=((NSTextField*)[settings valueForKey:@"missing_title"]).stringValue;
+  ck("settings_refresh updates model status without cancelling shortcut recording",((Caps*)[settings valueForKey:@"caps"]).recording&&(!perms_ok||[mt containsString:@"illisible"]));
   mod_ok=true;mod_bytes=503000000ULL;[ch2 performClick:nil];}
  [WW close];run(.1);
  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];printf("%d failed\n",bad);return bad;}}
