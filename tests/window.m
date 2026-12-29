@@ -11,6 +11,14 @@ void note(NSString*s){printf("     log: %s\n",s.UTF8String);}
 NSString*data_path(NSString*n){return [dir stringByAppendingPathComponent:n];}
 static bool cl=true; bool cleanup_on(void){return cl;} void cleanup_set(bool b){cl=b;}
 static NSMutableSet*ks; bool key_known(NSString*s){return [ks containsObject:s];}
+void status_set_overlay(uint32_t s){(void)s;}
+static bool mod_ok=true; bool model_is_ready(void){return mod_ok;}
+uint64_t model_file_bytes(void){return mod_ok?503000000ULL:0;}
+NSDictionary<NSString*,NSNumber*>*provider_health(NSString*s){return [s isEqual:@"cerebras"]?@{@"ok":@YES,@"status":@200,@"ms":@218,@"seen":@YES}:nil;}
+static NSString*pref_mic=@"";
+NSArray<NSDictionary<NSString*,NSString*>*>*audio_inputs(void){return @[@{@"uid":@"BuiltInMic",@"name":@"Micro MacBook Pro",@"bt":@"0"},@{@"uid":@"AirPodsUID",@"name":@"AirPods Pro",@"bt":@"1"}];}
+NSString*audio_preferred_uid(void){return pref_mic;}
+void audio_set_preferred_uid(NSString*u){pref_mic=u?:@"";}
 void key_save(NSString*s,NSString*k,void(^d)(NSString*)){dispatch_after(dispatch_time(0,200*NSEC_PER_MSEC),dispatch_get_main_queue(),^{if([k isEqual:@"good"]){[ks addObject:s];d(nil);}else d(@"Le service refuse cette clé");});}
 static void run(double s){double e=CACurrentMediaTime()+s;while(CACurrentMediaTime()<e){NSEvent*v=[NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate dateWithTimeIntervalSinceNow:.005] inMode:NSDefaultRunLoopMode dequeue:YES];if(v)[NSApp sendEvent:v];}}
 static NSWindow*W; static const char*out;
@@ -52,8 +60,10 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  NSMenu*bar=[NSMenu new],*ed=[[NSMenu alloc]initWithTitle:@"E"];[ed addItemWithTitle:@"Copier" action:@selector(copy:) keyEquivalent:@"c"];[bar addItemWithTitle:@"E" action:nil keyEquivalent:@""].submenu=ed;NSApp.mainMenu=bar;
  double now=NSDate.date.timeIntervalSince1970;NSMutableString*h=[NSMutableString new];
  [h appendString:@"{\"raw\":\"a\",\"clean\":\"Ajoute une ligne sur les délais à la fin.\",\"by\":\"groq\",\"audio_ms\":4100}\n"];
- NSArray*H=@[@"Je te rappelle après le déjeuner.",@"J’ai trouvé la cause, je corrige ce matin.",@"Pense à relire le document avant de l’envoyer, surtout la partie sur le budget, et dis-moi si quelque chose te gêne.",@"On peut avancer la réunion à jeudi, si ça te va."];double ago[]={90000,4000,840,120};
- for(int i=0;i<4;i++)[h appendFormat:@"{\"at\":%.0f,\"raw\":\"x\",\"clean\":\"%@\",\"by\":\"%@\",\"audio_ms\":%d}\n",now-ago[i],H[i],i==1?@"brut":@"groq",3000+i*1700];
+ NSArray*H=@[@"Je te rappelle après le déjeuner.",@"J’ai trouvé la cause, je corrige ce matin.",@"Pense à envoyer la maquette à Anouk avant jeudi matin, surtout la partie sur le budget, et dis-moi si quelque chose te gêne.",@"On peut avancer la réunion à jeudi, si ça te va."];
+ NSArray*R=@[@"je te rappelle après le déjeuner",@"j'ai trouvé la cause je corrige ce matin",@"euh pense à envoyer la maquette à Anouka avant jeudi matin surtout la partie sur le budget et dis-moi si quelque chose te gêne",@"on peut avancer la réunion à jeudi si ça te va"];
+ double ago[]={90000,4000,840,120};
+ for(int i=0;i<4;i++)[h appendFormat:@"{\"at\":%.0f,\"raw\":\"%@\",\"clean\":\"%@\",\"by\":\"%@\",\"audio_ms\":%d}\n",now-ago[i],R[i],H[i],i==1?@"brut":@"cerebras",3000+i*1700];
  [h writeToFile:data_path(@"history.jsonl") atomically:YES encoding:4 error:nil];
  [@"Kerguelen\nMaëlys = Maélis, Maëlis\nretrigger = au trigger, au trieur\nAnouk = Anouka, Anouque\n" writeToFile:data_path(@"mots.txt") atomically:YES encoding:4 error:nil];
  settings_open(PAGE_GENERAL);W=[settings valueForKey:@"window"];run(.3);
@@ -96,12 +106,26 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  NSData*badb=[NSData dataWithBytes:"\xff\xfe\xff" length:3];[badb writeToFile:data_path(@"mots.txt") atomically:YES];[settings performSelector:@selector(refresh)];fld(@"Mot").stringValue=@"Perdu";[settings performSelector:@selector(add)];ck("unreadable file untouched",[[NSData dataWithContentsOfFile:data_path(@"mots.txt")] isEqual:badb]&&says(@"illisible"));
  [NSFileManager.defaultManager removeItemAtPath:data_path(@"mots.txt") error:nil];[settings performSelector:@selector(refresh)];shot("dictionary-empty");ck("empty list",says(@"Aucun mot"));
  [btn(@"Historique") performClick:nil];shot("history");ck("newest first, old entry without a date",says(@"Il y a 2 min")&&says(@"sans nettoyage"));
- NSTextField*q=fld(@"Chercher");q.stringValue=@"REUNION";[settings performSelector:@selector(search)];ck("search without accents",((NSArray*)[settings valueForKey:@"found"]).count==1);q.stringValue=@"zzz";[settings performSelector:@selector(search)];ck("no result",says(@"Aucune dictée"));
+ NSTextField*q=fld(@"Chercher");q.stringValue=@"REUNION";[settings performSelector:@selector(search)];ck("search without accents",((NSArray*)[settings valueForKey:@"found"]).count==1);
+ q.stringValue=@"Anouka";[settings performSelector:@selector(search)];ck("search matches raw text heard by mic",((NSArray*)[settings valueForKey:@"found"]).count==1);
+ q.stringValue=@"zzz";[settings performSelector:@selector(search)];ck("no result",says(@"Aucune dictée"));
  q.stringValue=@"";[settings performSelector:@selector(search)];
+ [btn(@"Filtre historique : Brut") performClick:nil];ck("history filter Brut keeps only raw rows",((NSArray*)[settings valueForKey:@"found"]).count==1);
+ [btn(@"Filtre historique : Propre") performClick:nil];ck("history filter Propre keeps cleaned rows",((NSArray*)[settings valueForKey:@"found"]).count==4);
+ [btn(@"Filtre historique : Tout") performClick:nil];ck("history filter Tout restores all rows",((NSArray*)[settings valueForKey:@"found"]).count==5);
+ // Expand row 1 (Anouk / Anouka) to inspect clean + Entendu + 1-click dictionary suggestion.
+ [settings setValue:@1 forKey:@"expanded_row"];[(NSTableView*)[settings valueForKey:@"table"] reloadData];run(.2);shot("history-expanded");
+ ck("expanded row shows Entendu and + Dictionnaire suggestion",says(@"Entendu")&&btn(@"+ Dictionnaire : Anouka → Anouk")!=nil&&btn(@"Copier brut")!=nil);
+ [btn(@"+ Dictionnaire : Anouka → Anouk") performClick:nil];run(.15);
+ ck("+ Dictionnaire pre-fills word and heard fields",[fld(@"Mot").stringValue isEqual:@"Anouk"]&&[fld(@"Entendu").stringValue isEqual:@"Anouka"]);
+ [btn(@"Historique") performClick:nil];run(.1);
+ [settings setValue:@0 forKey:@"expanded_row"];[(NSTableView*)[settings valueForKey:@"table"] reloadData];run(.1);
+ [btn(@"Supprimer cette dictée") performClick:nil];run(.1);
+ ck("single-row delete removes only one history entry",((NSArray*)[settings valueForKey:@"history"]).count==4);
  {[W makeFirstResponder:nil];NSInteger n=NSPasteboard.generalPasteboard.changeCount;bool threw=false;@try{ck("cmd+c finds nobody",![NSApp sendAction:@selector(copy:) to:nil from:ed.itemArray[0]]);}@catch(NSException*x){threw=true;}ck("cmd+c with nothing selected does nothing",!threw&&NSPasteboard.generalPasteboard.changeCount==n);}
  [btn(@"Tout effacer…") performClick:nil];run(.5);ck("asks first",W.attachedSheet&&has(@"history.jsonl"));[W endSheet:W.attachedSheet returnCode:NSAlertSecondButtonReturn];run(.5);ck("no keeps all",has(@"history.jsonl"));
  [btn(@"Tout effacer…") performClick:nil];run(.5);[W endSheet:W.attachedSheet returnCode:NSAlertFirstButtonReturn];run(.6);ck("yes erases",!has(@"history.jsonl")&&says(@"apparaîtront"));
- [btn(@"Nettoyage") performClick:nil];shot("cleanup");[btn(@"Nettoyer le texte") performClick:nil];ck("cleanup off",!cl);
+ [btn(@"Nettoyage") performClick:nil];shot("cleanup");ck("cleanup shows live latency and privacy card",says(@"218 ms")&&says(@"relais à 400 ms")&&says(@"Confidentialité"));[btn(@"Nettoyer le texte") performClick:nil];ck("cleanup off",!cl);
  method_exchangeImplementations(class_getInstanceMethod(NSWorkspace.class,@selector(openURL:)),class_getInstanceMethod(NSWorkspace.class,@selector(fake_open:)));
  [btn(@"Ouvrir la console Groq dans le navigateur") performClick:nil];ck("the console opens and the key stays",[opened.absoluteString isEqual:@"https://console.groq.com/keys"]&&!fld(@"Colle"));
  [ks removeObject:@"cerebras"];[btn(@"Nettoyage") performClick:nil];shot("cleanup-no-key");[btn(@"Créer une clé Cerebras dans le navigateur") performClick:nil];ck("without a key, the site opens and the field waits",[opened.host isEqual:@"cloud.cerebras.ai"]&&fld(@"Colle"));shot("key-entry");
@@ -130,4 +154,16 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
   caret_split_window(@"Bonjour monde",7,&cb,&ca);ck("caret splits UTF-16 window at caret",([cb isEqual:@"Bonjour"]&&[ca isEqual:@" monde"]));
   // Split right inside a UTF-16 surrogate pair (😀 = 0xD83D 0xDE00) must trim lone surrogates cleanly.
   NSString *em=@"a\U0001F600b";caret_split_window(em,2,&cb,&ca);ck("caret trims lone surrogates on split",([cb isEqual:@"a"]&&[ca isEqual:@"b"]));}
+ // Test mic selector, Increase Contrast mode, and Welcome onboarding window.
+ [btn(@"Général") performClick:nil];run(.15);
+ {NSPopUpButton*mp=[settings valueForKey:@"mic_popup"];ck("mic popup lists Automatique + inputs",mp.numberOfItems==4);
+  [mp selectItemAtIndex:2];[settings performSelector:@selector(mic_changed:) withObject:mp];ck("mic selection persists uid",[pref_mic isEqual:@"BuiltInMic"]);
+  [mp selectItemAtIndex:0];[settings performSelector:@selector(mic_changed:) withObject:mp];ck("mic Automatique clears uid",[pref_mic isEqual:@""]);}
+ controls_set_contrast_override(1);[settings show:PAGE_GENERAL];((Card*)[settings valueForKey:@"missing"]).hidden=YES;run(.15);shot("general-contrast");
+ ck("increase contrast lifts soft color",high_contrast());
+ controls_set_contrast_override(-1);
+ welcome_open();NSWindow*WW=[welcome valueForKey:@"window"];run(.2);
+ {NSView*v=WW.contentView.superview;NSBitmapImageRep*b=[v bitmapImageRepForCachingDisplayInRect:v.bounds];[v cacheDisplayInRect:v.bounds toBitmapImageRep:b];[[b representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[NSString stringWithFormat:@"%s/bienvenue.png",out] atomically:YES];}
+ ck("welcome window renders title, prereqs, and sandbox",WW!=nil&&[WW.title isEqual:@"Bienvenue dans Aius"]);
+ [WW close];run(.1);
  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];printf("%d failed\n",bad);return bad;}}

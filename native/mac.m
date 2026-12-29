@@ -81,12 +81,48 @@ static bool in_secure_field(void) {
     return secure;
 }
 
+static NSString *last_dictation;
+static NSDictionary *last_dictation_meta;
+static NSString *latest_dictation_text(void) {
+    NSString *path = data_path(@"history.jsonl");
+    NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+    if (!a) {
+        last_dictation = nil;
+        last_dictation_meta = nil;
+        return nil;
+    }
+    NSDictionary *meta = @{@"date" : a.fileModificationDate ?: NSDate.distantPast, @"size" : @(a.fileSize)};
+    if (last_dictation && [meta isEqual:last_dictation_meta]) return last_dictation;
+    last_dictation = nil;
+    last_dictation_meta = meta;
+    NSData *d = [NSData dataWithContentsOfFile:path];
+    if (!d.length) return nil;
+    const char *p = d.bytes, *end = p + d.length;
+    while (end > p && (end[-1] == '\n' || end[-1] == '\r')) end--;
+    const char *start = end;
+    while (start > p && start[-1] != '\n') start--;
+    if (end <= start) return nil;
+    NSDictionary *one = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)start length:(NSUInteger)(end - start) freeWhenDone:NO] options:0 error:nil];
+    if ([one isKindOfClass:NSDictionary.class] && [one[@"clean"] isKindOfClass:NSString.class]) {
+        last_dictation = [one[@"clean"] copy];
+        return last_dictation;
+    }
+    return nil;
+}
+
 void mac_history(const uint8_t *p, size_t n) {
     if (in_secure_field()) {
         note(@"history skipped in secure field");
         return;
     }
-    append(data_path(@"history.jsonl"), str(p, n));
+    NSString *line = str(p, n);
+    append(data_path(@"history.jsonl"), line);
+    NSDictionary *one = [NSJSONSerialization JSONObjectWithData:[line dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+    if ([one isKindOfClass:NSDictionary.class] && [one[@"clean"] isKindOfClass:NSString.class]) {
+        last_dictation = [one[@"clean"] copy];
+        NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:data_path(@"history.jsonl") error:nil];
+        last_dictation_meta = a ? @{@"date" : a.fileModificationDate ?: NSDate.distantPast, @"size" : @(a.fileSize)} : nil;
+    }
 }
 
 // ---- microphone: transport-aware capture with Bluetooth HFP shield and multi-channel downmix ----
@@ -145,6 +181,74 @@ static bool device_has_input(AudioDeviceID dev) {
     }
     free(list);
     return has;
+}
+
+static NSString *const MIC_PREF = @"micro";
+
+static NSString *device_string_prop(AudioDeviceID dev, AudioObjectPropertySelector sel) {
+    CFStringRef s = NULL;
+    UInt32 sz = sizeof(s);
+    AudioObjectPropertyAddress addr = {sel, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &sz, &s) != noErr || !s) return nil;
+    NSString *out = CFBridgingRelease(s);
+    return out.length ? out : nil;
+}
+
+NSArray<NSDictionary<NSString *, NSString *> *> *audio_inputs(void) {
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *out = [NSMutableArray new];
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &sz) != noErr || sz == 0) return out;
+    UInt32 count = sz / sizeof(AudioDeviceID);
+    AudioDeviceID *devs = malloc(sz);
+    if (!devs) return out;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, devs) == noErr) {
+        for (UInt32 i = 0; i < count; i++) {
+            if (!device_has_input(devs[i])) continue;
+            NSString *uid = device_string_prop(devs[i], kAudioDevicePropertyDeviceUID);
+            NSString *name = device_string_prop(devs[i], kAudioObjectPropertyName);
+            if (!uid.length || !name.length) continue;
+            bool bt = is_bt_transport(device_transport(devs[i]));
+            [out addObject:@{@"uid" : uid, @"name" : name, @"bt" : bt ? @"1" : @"0"}];
+        }
+    }
+    free(devs);
+    return out;
+}
+
+NSString *audio_preferred_uid(void) {
+    NSString *uid = [NSUserDefaults.standardUserDefaults stringForKey:MIC_PREF];
+    return uid.length ? uid : @"";
+}
+
+static void mic_close(void);
+
+void audio_set_preferred_uid(NSString *uid) {
+    if (uid.length) [NSUserDefaults.standardUserDefaults setObject:uid forKey:MIC_PREF];
+    else [NSUserDefaults.standardUserDefaults removeObjectForKey:MIC_PREF];
+    if (!mic_active) mic_close();
+}
+
+static AudioDeviceID find_input_by_uid(NSString *target) {
+    if (!target.length) return kAudioObjectUnknown;
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    UInt32 sz = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &sz) != noErr || sz == 0) return kAudioObjectUnknown;
+    UInt32 count = sz / sizeof(AudioDeviceID);
+    AudioDeviceID *devs = malloc(sz);
+    if (!devs) return kAudioObjectUnknown;
+    AudioDeviceID found = kAudioObjectUnknown;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, devs) == noErr) {
+        for (UInt32 i = 0; i < count; i++) {
+            if (!device_has_input(devs[i])) continue;
+            if ([device_string_prop(devs[i], kAudioDevicePropertyDeviceUID) isEqualToString:target]) {
+                found = devs[i];
+                break;
+            }
+        }
+    }
+    free(devs);
+    return found;
 }
 
 static AudioDeviceID find_builtin_input(void) {
@@ -241,13 +345,14 @@ static bool mic_open(bool keep_rate) {
     engine = [AVAudioEngine new];
     AudioDeviceID def = default_input_device();
     AudioDeviceID bound = kAudioObjectUnknown;
-    if (!lid_closed() && is_bt_transport(device_transport(def))) {
-        AudioDeviceID bi = find_builtin_input();
-        if (bi != kAudioObjectUnknown && engine.inputNode.audioUnit) {
-            if (AudioUnitSetProperty(engine.inputNode.audioUnit, kAudioOutputUnitProperty_CurrentDevice,
-                                     kAudioUnitScope_Global, 0, &bi, sizeof(bi)) == noErr) {
-                bound = bi;
-            }
+    AudioDeviceID wanted = find_input_by_uid(audio_preferred_uid());
+    if (wanted == kAudioObjectUnknown && !lid_closed() && is_bt_transport(device_transport(def))) {
+        wanted = find_builtin_input();
+    }
+    if (wanted != kAudioObjectUnknown && engine.inputNode.audioUnit) {
+        if (AudioUnitSetProperty(engine.inputNode.audioUnit, kAudioOutputUnitProperty_CurrentDevice,
+                                 kAudioUnitScope_Global, 0, &wanted, sizeof(wanted)) == noErr) {
+            bound = wanted;
         }
     }
     AVAudioFormat *hw = [engine.inputNode outputFormatForBus:0];
@@ -445,10 +550,21 @@ static NSMutableData *to_16k(NSData *raw, double in_rate) {
 }
 
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
+static bool model_ready_flag, model_seen_flag, ui_running;
+static NSString *model_file_path;
+static void status_refresh(void);
+
+bool model_is_ready(void) { return model_ready_flag; }
+uint64_t model_file_bytes(void) {
+    if (!model_file_path.length) return 0;
+    NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:model_file_path error:nil];
+    return a ? a.fileSize : 0;
+}
 
 // Loads the model and runs it once on silence: the first run compiles the GPU programs, about 0.6 s.
 void mac_stt_load(const uint8_t *p, size_t n) {
     NSString *path = str(p, n);
+    model_file_path = [path copy];
     dispatch_async(stt_queue, ^{
         transcribe_log_set(quiet, NULL);
         transcribe_init_backends_default();
@@ -458,7 +574,14 @@ void mac_stt_load(const uint8_t *p, size_t n) {
             run_stt(silence, 32000);
             free(silence);
         }
-        post(EV_READY, stt != NULL);
+        bool loaded = stt != NULL;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            model_ready_flag = loaded;
+            model_seen_flag = true;
+            status_refresh();
+            if (ui_running) welcome_open_if_needed();
+        });
+        post(EV_READY, loaded);
     });
 }
 void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
@@ -487,6 +610,12 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
 static NSURLSession *web;
 static NSMutableDictionary<NSString *, NSString *> *keys;
 static NSMutableDictionary<NSNumber *, NSNumber *> *statuses;
+static NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *health;
+
+NSDictionary<NSString *, NSNumber *> *provider_health(NSString *service) {
+    if (!service.length) return nil;
+    @synchronized(texts) { return health[service]; }
+}
 
 static NSString *const KEYCHAIN = @"dictation-relay";
 static NSMutableDictionary<NSString *, NSString *> *bases;
@@ -526,13 +655,18 @@ static NSMutableURLRequest *request_with(NSString *url, NSString *secret) {
 }
 static NSMutableURLRequest *request(NSString *url, NSString *service) { return request_with(url, keys[service]); }
 void mac_post(uint64_t ident, const uint8_t *u, size_t un, const uint8_t *k, size_t kn, const uint8_t *b, size_t bn) {
-    NSMutableURLRequest *r = request([str(u, un) stringByAppendingString:@"/chat/completions"], str(k, kn));
+    NSString *service = str(k, kn);
+    NSMutableURLRequest *r = request([str(u, un) stringByAppendingString:@"/chat/completions"], service);
     r.HTTPMethod = @"POST";
     r.HTTPBody = [NSData dataWithBytes:b length:bn];
+    CFTimeInterval t0 = CACurrentMediaTime();
     [[web dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *res, NSError *e) {
+        int code = e ? -(int)labs(e.code) : (int)((NSHTTPURLResponse *)res).statusCode;
+        int ms = (int)llround((CACurrentMediaTime() - t0) * 1000.0);
         @synchronized(texts) {
             texts[@(ident)] = (d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil) ?: @"";
-            statuses[@(ident)] = @(e ? -(int)labs(e.code) : (int)((NSHTTPURLResponse *)res).statusCode);
+            statuses[@(ident)] = @(code);
+            health[service] = @{@"ok" : @(code == 200), @"status" : @(code), @"ms" : @(ms), @"seen" : @YES};
         }
         post(EV_HTTP, ident);
     }] resume];
@@ -830,17 +964,117 @@ void mac_paste(const uint8_t *p, size_t n) {
 }
 
 // ---- the menu bar ----
+static uint32_t ui_overlay_state;
+static NSStatusItem *item;
+
+static bool prereqs_missing(void) {
+    bool mic_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+    bool ax_ok = AXIsProcessTrusted();
+    bool mod_ok = !model_seen_flag || model_ready_flag;
+    return !mic_ok || !ax_ok || !mod_ok;
+}
+
+static void status_refresh(void) {
+    if (!item.button) return;
+    item.button.appearsDisabled = prereqs_missing();
+}
+
+void status_set_overlay(uint32_t state) {
+    ui_overlay_state = state;
+    status_refresh();
+}
+
+static NSString *shortcut_hint_line(void) {
+    NSString *keys_str = [shortcut_caps() componentsJoinedByString:@" "];
+    if (shortcut_taps() == 1 && !shortcut_hold()) return [NSString stringWithFormat:@"Appuie sur %@ et parle", keys_str];
+    if (shortcut_taps() == 2 && !shortcut_hold()) return [NSString stringWithFormat:@"Appuie deux fois sur %@ et parle", keys_str];
+    if (shortcut_taps() == 1) return [NSString stringWithFormat:@"Clique ou maintiens %@ pour parler", keys_str];
+    return [NSString stringWithFormat:@"Maintiens %@ et parle", keys_str];
+}
+
 @interface Menu : NSObject <NSMenuDelegate, NSApplicationDelegate>
 @end
 @implementation Menu
 - (void)quit { post(EV_QUIT, 0); }
 - (void)page:(NSMenuItem *)i { settings_open(i.tag); }
+- (void)open_welcome { welcome_open(); }
+- (void)copy_last {
+    NSString *s = latest_dictation_text();
+    if (!s.length) return;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:s forType:NSPasteboardTypeString];
+}
+- (void)toggle_cleanup { cleanup_set(!cleanup_on()); }
 - (void)menuNeedsUpdate:(NSMenu *)m {
-    NSString *keys = [shortcut_caps() componentsJoinedByString:@" "];
-    m.itemArray[0].title = shortcut_hold() ? [NSString stringWithFormat:@"Maintiens %@ et parle", keys] : [NSString stringWithFormat:shortcut_taps() == 2 ? @"Appuie deux fois sur %@ et parle" : @"Appuie sur %@ et parle", keys];
+    status_refresh();
+    [m removeAllItems];
+    bool mic_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+    bool ax_ok = AXIsProcessTrusted();
+    bool mod_missing = model_seen_flag && !model_ready_flag;
+    NSString *headline = @"Prêt";
+    NSColor *dot = [NSColor colorWithSRGBRed:0.498 green:0.827 blue:0.647 alpha:1];
+    if (mod_missing) { headline = @"Modèle vocal absent"; dot = [NSColor colorWithSRGBRed:0.941 green:0.706 blue:0.620 alpha:1]; }
+    else if (!mic_ok || !ax_ok) { headline = @"Autorisation manquante"; dot = [NSColor colorWithSRGBRed:0.941 green:0.706 blue:0.620 alpha:1]; }
+    else if (ui_overlay_state == 1) { headline = @"Écoute…"; }
+    else if (ui_overlay_state == 2) { headline = @"Nettoyage…"; }
+
+    NSMenuItem *head = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"●  %@\n%@", headline, shortcut_hint_line()]];
+    [attr addAttributes:@{NSForegroundColorAttributeName : dot, NSFontAttributeName : [NSFont systemFontOfSize:10]} range:NSMakeRange(0, 1)];
+    [attr addAttributes:@{NSForegroundColorAttributeName : NSColor.labelColor, NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightMedium]} range:NSMakeRange(3, headline.length)];
+    [attr addAttributes:@{NSForegroundColorAttributeName : NSColor.secondaryLabelColor, NSFontAttributeName : [NSFont systemFontOfSize:11]} range:NSMakeRange(4 + headline.length, attr.length - 4 - headline.length)];
+    head.attributedTitle = attr;
+    [m addItem:head];
+
+    if (mod_missing || !mic_ok || !ax_ok) {
+        NSMenuItem *cfg = [m addItemWithTitle:@"Configurer Aius…" action:@selector(open_welcome) keyEquivalent:@""];
+        cfg.target = self;
+    }
+
+    [m addItem:NSMenuItem.separatorItem];
+
+    NSString *last = latest_dictation_text();
+    NSMenuItem *copy = [[NSMenuItem alloc] initWithTitle:last.length ? @"Copier la dernière dictée" : @"Aucune dictée récente"
+                                                  action:last.length ? @selector(copy_last) : nil
+                                           keyEquivalent:@""];
+    copy.target = self;
+    if (last.length) {
+        NSString *top = @"Copier la dernière dictée";
+        NSString *flat = [[last componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
+        NSString *snippet = flat;
+        if (flat.length > 42) {
+            NSUInteger cut = [flat rangeOfComposedCharacterSequenceAtIndex:41].location;
+            snippet = [[flat substringToIndex:cut] stringByAppendingString:@"…"];
+        }
+        NSMutableAttributedString *ca = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@\n\"%@\"", top, snippet]];
+        [ca addAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13]} range:NSMakeRange(0, top.length)];
+        [ca addAttributes:@{NSForegroundColorAttributeName : NSColor.secondaryLabelColor, NSFontAttributeName : [NSFont systemFontOfSize:11]} range:NSMakeRange(top.length + 1, ca.length - top.length - 1)];
+        copy.attributedTitle = ca;
+    }
+    [m addItem:copy];
+
+    NSString *active_svc = key_known(@"cerebras") ? @"Cerebras" : key_known(@"groq") ? @"Groq" : nil;
+    NSString *clean_title = (cleanup_on() && active_svc) ? [NSString stringWithFormat:@"Nettoyer le texte (%@)", active_svc] : @"Nettoyer le texte";
+    NSMenuItem *clean = [m addItemWithTitle:clean_title action:@selector(toggle_cleanup) keyEquivalent:@""];
+    clean.target = self;
+    clean.state = cleanup_on() ? NSControlStateValueOn : NSControlStateValueOff;
+
+    [m addItem:NSMenuItem.separatorItem];
+    NSArray *pages = @[ @"Général…", @"Dictionnaire…", @"Historique…", @"Nettoyage…" ];
+    for (NSInteger i = PAGE_GENERAL; i <= PAGE_CLEANUP; i++) {
+        NSMenuItem *p = [m addItemWithTitle:pages[(NSUInteger)i] action:@selector(page:) keyEquivalent:i == PAGE_GENERAL ? @"," : @""];
+        p.target = self;
+        p.tag = i;
+    }
+    [m addItem:NSMenuItem.separatorItem];
+    [m addItemWithTitle:@"Quitter" action:@selector(quit) keyEquivalent:@"q"].target = self;
 }
 // Opening the app again while it runs.
-- (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v { settings_open(PAGE_GENERAL); return NO; }
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v {
+    if (prereqs_missing()) welcome_open();
+    else settings_open(PAGE_GENERAL);
+    return NO;
+}
 @end
 /// The icon's ribbon A as a flat shape. The menu bar gives it the colour of its neighbours.
 static NSImage *bar_icon(void) {
@@ -869,13 +1103,14 @@ static NSImage *bar_icon(void) {
     return flat;
 }
 static Menu *menu_target;
-static NSStatusItem *item;
 
 void mac_init(bool ui) {
+    ui_running = ui;
     queue = [NSMutableArray new];
     texts = [NSMutableDictionary new];
     stt_dropped = [NSMutableSet new];
     statuses = [NSMutableDictionary new];
+    health = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
     bases = [NSMutableDictionary new];
     samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
@@ -904,19 +1139,8 @@ void mac_init(bool ui) {
     item.button.image = bar_icon();
     NSMenu *m = [NSMenu new];
     m.delegate = menu_target;
-    [m addItemWithTitle:@"Aius" action:nil keyEquivalent:@""];
-    [m addItem:NSMenuItem.separatorItem];
-    NSArray *pages = @[ @"Réglages…", @"Dictionnaire…", @"Historique…" ];
-    for (NSInteger i = PAGE_GENERAL; i <= PAGE_HISTORY; i++) {
-        NSMenuItem *p = [m addItemWithTitle:pages[(NSUInteger)i] action:@selector(page:) keyEquivalent:@""];
-        p.target = menu_target;
-        p.tag = i;
-    }
-    [m addItem:NSMenuItem.separatorItem];
-    [m addItemWithTitle:@"Quitter" action:@selector(quit) keyEquivalent:@""].target = menu_target;
     item.menu = m;
-    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {}];
-    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
+    status_refresh();
 }
 
 // Waits up to `ms` for the next event while the interface keeps running.

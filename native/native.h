@@ -42,6 +42,20 @@ void key_save(NSString *service, NSString *key, void (^done)(NSString *why));
 
 enum { PAGE_GENERAL, PAGE_DICTIONARY, PAGE_HISTORY, PAGE_CLEANUP };
 void settings_open(NSInteger page);
+void welcome_open(void);
+void welcome_open_if_needed(void);
+
+/// Live status and hardware hooks between mac.m, overlay.m, and settings.m.
+void status_set_overlay(uint32_t state);
+bool model_is_ready(void);
+/// File size of model.gguf in bytes, or 0 if absent.
+uint64_t model_file_bytes(void);
+/// Last cleanup provider result (`ok`, `status`, `ms`, `seen`), or nil if never called.
+NSDictionary<NSString *, NSNumber *> *provider_health(NSString *service);
+/// Available CoreAudio input devices (`uid`, `name`, `bt`).
+NSArray<NSDictionary<NSString *, NSString *> *> *audio_inputs(void);
+NSString *audio_preferred_uid(void);
+void audio_set_preferred_uid(NSString *uid);
 
 /// App kinds shared with `fit.blood`.
 enum { CARET_PROSE = 0, CARET_SEARCH = 1, CARET_TERMINAL = 2, CARET_CODE = 3 };

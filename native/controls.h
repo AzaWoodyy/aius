@@ -6,14 +6,18 @@ NSColor *rgb(uint32_t hex);
 NSGradient *chrome(void);
 NSColor *ink(void);
 NSColor *soft(void);
+bool high_contrast(void);
+/// Test hook: -1 follows macOS Increase Contrast, 0 forces off, 1 forces on.
+void controls_set_contrast_override(int mode);
 NSTextField *text(NSString *s, CGFloat size, NSFontWeight weight, NSColor *color);
 
 /// A view measured from its top left corner.
 @interface Pane : NSView
 @end
 
-/// The window's satin graphite, with the darker line under the menu.
+/// The window's satin graphite, with the darker line under the menu (omitted when `flat` is YES).
 @interface Backdrop : Pane
+@property(nonatomic) BOOL flat;
 @end
 
 /// A raised plate. Lines separate rows at the heights in `cuts`.

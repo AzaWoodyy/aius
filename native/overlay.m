@@ -259,6 +259,7 @@ static NSScreen *active_screen(void) {
 void mac_overlay(uint32_t next) {
     static uint64_t turn;
     uint64_t mine = ++turn;
+    status_set_overlay(next);
     if (next == HIDDEN) {
         // Appearing is instant, leaving is a short fade, which a new dictation interrupts.
         display.paused = YES;

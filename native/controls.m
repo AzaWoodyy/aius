@@ -5,8 +5,15 @@
 NSColor *rgb(uint32_t hex) { return [NSColor colorWithSRGBRed:(hex >> 16) / 255.0 green:(hex >> 8 & 255) / 255.0 blue:(hex & 255) / 255.0 alpha:1]; }
 static NSColor *white(CGFloat alpha) { return [NSColor colorWithWhite:1 alpha:alpha]; }
 static NSColor *black(CGFloat alpha) { return [NSColor colorWithWhite:0 alpha:alpha]; }
-NSColor *ink(void) { return rgb(0xe9ebef); }
-NSColor *soft(void) { return rgb(0x9fa8b5); }
+static int contrast_override = -1;
+void controls_set_contrast_override(int mode) { contrast_override = mode; }
+bool high_contrast(void) {
+    if (contrast_override >= 0) return contrast_override != 0;
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+}
+
+NSColor *ink(void) { return high_contrast() ? rgb(0xf4f6f9) : rgb(0xe9ebef); }
+NSColor *soft(void) { return high_contrast() ? rgb(0xc2cbd6) : rgb(0x9fa8b5); }
 NSGradient *chrome(void) {
     static NSGradient *g;
     if (!g) g = [[NSGradient alloc] initWithColorsAndLocations:rgb(0xf3f0f7), 0.0, rgb(0xb4b1c6), 0.16, rgb(0xcdb9e2), 0.32, rgb(0x8b9fc0), 0.5, rgb(0xe3e9f0), 0.63, rgb(0xa5c8d6), 0.78, rgb(0xc9a9cc), 0.92, rgb(0xeeeaf3), 1.0, nil];
@@ -25,13 +32,14 @@ static void stroke(NSRect r, CGFloat radius, NSColor *c) { [c set]; [round_rect(
 static void shine(NSRect r, CGFloat radius) { [chrome() drawInBezierPath:round_rect(r, radius) angle:22]; }
 /// Dark and pressed into the plate.
 static void sunken(NSRect r, CGFloat radius) {
-    fill(NSOffsetRect(r, 0, 1), radius, white(0.09));
+    fill(NSOffsetRect(r, 0, 1), radius, white(high_contrast() ? 0.14 : 0.09));
     fill(r, radius, rgb(0x0c0f13));
-    stroke(r, radius, black(0.6));
+    stroke(r, radius, high_contrast() ? white(0.32) : black(0.6));
 }
 static void raised(NSRect r, CGFloat radius, bool down) {
     fill(NSOffsetRect(r, 0, 1), radius, black(0.45));
     [[[NSGradient alloc] initWithStartingColor:rgb(down ? 0x252b33 : 0x3d464f) endingColor:rgb(down ? 0x2b323a : 0x282e36)] drawInBezierPath:round_rect(r, radius) angle:90];
+    if (high_contrast()) stroke(r, radius, white(down ? 0.28 : 0.38));
     if (down) return;
     [NSGraphicsContext saveGraphicsState];
     [round_rect(r, radius) addClip];
@@ -59,10 +67,11 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
 - (void)drawRect:(NSRect)dirty {
     NSRect b = self.bounds;
     [[[NSGradient alloc] initWithColorsAndLocations:rgb(0x2a3139), 0.0, rgb(0x1a1e25), 0.45, rgb(0x14171d), 1.0, nil] drawInRect:b angle:80];
+    if (self.flat) return;
     [[[NSGradient alloc] initWithStartingColor:[rgb(0x3a444f) colorWithAlphaComponent:0.6] endingColor:[rgb(0x2a3139) colorWithAlphaComponent:0]] drawInRect:NSMakeRect(0, 0, b.size.width, 92) angle:90];
     [black(0.55) set];
     NSRectFillUsingOperation(NSMakeRect(0, 91, b.size.width, 1), NSCompositingOperationSourceOver);
-    [white(0.07) set];
+    [white(high_contrast() ? 0.22 : 0.07) set];
     NSRectFillUsingOperation(NSMakeRect(0, 92, b.size.width, 1), NSCompositingOperationSourceOver);
 }
 // A click beside a field ends typing.
@@ -72,9 +81,10 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
 @implementation Card
 - (void)drawRect:(NSRect)dirty {
     NSRect b = self.bounds;
-    fill(b, 12, white(0.045));
-    stroke(b, 12, white(0.07));
-    [white(0.07) set];
+    bool hc = high_contrast();
+    fill(b, 12, white(hc ? 0.06 : 0.045));
+    stroke(b, 12, white(hc ? 0.32 : 0.07));
+    [white(hc ? 0.22 : 0.07) set];
     for (NSNumber *y in self.cuts) NSRectFillUsingOperation(NSMakeRect(16, y.doubleValue, b.size.width - 32, 1), NSCompositingOperationSourceOver);
 }
 @end
@@ -206,11 +216,11 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
     }
     case LOOK_WAVE: {
         if (on) shine(b, 12);
-        else stroke(b, 12, white(0.08));
+        else stroke(b, 12, white(high_contrast() ? 0.32 : 0.08));
         fill(NSInsetRect(b, 1.5, 1.5), 10.5, rgb(down ? 0x14181e : 0x0f1217));
         NSSize s = self.image.size;
-        [self.image drawInRect:NSMakeRect(NSMidX(b) - s.width / 2, 14, s.width, s.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:on ? 1 : 0.75 respectFlipped:YES hints:nil];
-        print(self.title, NSMakeRect(0, 60, b.size.width, 18), 13, NSFontWeightRegular, on ? ink() : soft());
+        [self.image drawInRect:NSMakeRect(NSMidX(b) - s.width / 2, 12, s.width, s.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:on ? 1 : 0.75 respectFlipped:YES hints:nil];
+        print(self.title, NSMakeRect(0, b.size.height - 26, b.size.width, 18), 13, NSFontWeightRegular, on ? ink() : soft());
         break;
     }
     }
