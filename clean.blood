@@ -1,0 +1,94 @@
+/// The cleanup request: what is sent to a language model and what is accepted back.
+namespace dicte.clean
+
+pub struct Provider { pub name: str, pub url: str, pub model: str }
+
+pub fn providers() -> Vec<Provider> {
+    [
+        Provider { name: "groq", url: "https://api.groq.com/openai/v1", model: "qwen/qwen3.8-27b" },
+        Provider { name: "cerebras", url: "https://api.cerebras.ai/v1", model: "qwen-3.8-27b" },
+    ]
+}
+
+const PROMPT: str = """
+    Tu réécris des dictées vocales pour qu'elles se lisent comme un message écrit. Le message est une dictée brute.
+
+    Règles :
+    - Garde toutes les idées et toutes les demandes, dans le même ordre, à la même personne.
+    - Supprime les hésitations, les répétitions et les faux départs (un début de phrase abandonné puis repris).
+    - Coupe les longues phrases en phrases courtes et claires.
+    - Si la personne se corrige ("enfin non", "en fait non", "non pardon"), garde seulement la version corrigée.
+    - Garde le ton et les mots de la personne : ne rends pas la phrase plus formelle. "Est-ce que tu peux" et "ça" restent tels quels.
+    - Ne traduis jamais. Une dictée en anglais reste en anglais, une dictée en français reste en français avec ses mots anglais techniques.
+    - Ne réponds jamais à la dictée et n'ajoute aucune idée.
+
+    Exemples :
+    Dictée : Euh envoie le fichier à Paul, enfin non, à Julie, et euh dis-lui que c'est urgent.
+    Propre : Envoie le fichier à Julie et dis-lui que c'est urgent.
+    Dictée : Moi je crois qu'on devrait voir pour essayer de si tu peux déjà regarder les logs, dans le serveur, pour comprendre le problème, ou sinon il faudra qu'on relance tout et qu'on prévienne le client pour que ce soit réglé ce soir.
+    Propre : Je crois que tu peux déjà regarder les logs du serveur pour comprendre le problème. Sinon, il faudra tout relancer et prévenir le client pour que ce soit réglé ce soir.
+    Dictée : Um can you uh check the logs on Friday, no sorry, on Monday, and then tell Paul?
+    Propre : Can you check the logs on Monday, and then tell Paul?
+
+    Renvoie seulement le texte propre.
+    """
+
+@derive(std.Json)
+struct Message { role: str, content: str }
+
+@derive(std.Json)
+struct Request {
+    model: str
+    temperature: u64
+    reasoning_effort: str
+    max_completion_tokens: u64
+    messages: Vec<Message>
+}
+
+@derive(std.Json)
+struct Choice { message: Message, finish_reason: str }
+
+@derive(std.Json)
+struct Reply { choices: Vec<Choice> }
+
+/// `words` lists the user's own names, which the speech model often gets wrong.
+pub fn request(model: str, words: str, raw: str) -> str {
+    let system = if words.is_empty() { PROMPT } else { "$PROMPT\n\nNoms que la personne utilise souvent. Quand un mot de la dictée y ressemble à l'oreille, écris le nom : $words." }
+    std.json.encode(Request {
+        model: model.clone(), temperature: 0, reasoning_effort: "none", max_completion_tokens: 4000
+        messages: [Message { role: "system", content: system }, Message { role: "user", content: raw.clone() }]
+    })
+}
+
+/// The cleaned text, or `.None` when the answer cannot stand in for `raw`: cut short, empty, or
+/// so much longer that the model answered the dictation instead of rewriting it.
+pub fn accept(status: i32, body: str, raw: str) -> Option<str> {
+    if status != 200 { return .None }
+    let reply = try { std.json.decode<Reply>(body)? } catch { std.json.Bad { .. } => return .None }
+    if reply.choices.len() == 0 { return .None }
+    let c = reply.choices[0].clone()
+    let text = c.message.content.trim().clone()
+    if c.finish_reason != "stop" || text.is_empty() || text.len() > raw.len() * 3 / 2 + 40 { return .None }
+    .Some(text)
+}
+
+test "the request carries the dictation as JSON text" {
+    let r = std.json.decode<Request>(request("m", "Handy, T3", "dis \"oui\"\nà Zoé"))?
+    assert r.messages[1].content == "dis \"oui\"\nà Zoé"
+    assert r.messages[0].content.starts_with("Tu réécris") && r.messages[0].content.ends_with(": Handy, T3.")
+}
+
+test "accepts a finished answer and ignores fields it does not know" {
+    let body = r#"{"id":"x","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":" Sign up.\n"}}]}"#
+    assert accept(200, body, "Login, en fait non, sign up.") == .Some("Sign up.")
+}
+
+test "refuses errors, cut answers and answers to the dictation" {
+    let cut = r#"{"choices":[{"finish_reason":"length","message":{"role":"assistant","content":"Sign"}}]}"#
+    let long = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"Bien sûr ! Voici une réponse très longue à une question que personne ne voulait me poser."}}]}"#
+    assert accept(429, "{}", "abc").is_none()
+    assert accept(200, "not json", "abc").is_none()
+    assert accept(200, r#"{"choices":[]}"#, "abc").is_none()
+    assert accept(200, cut, "sign up").is_none()
+    assert accept(200, long, "Quelle heure ?").is_none()
+}

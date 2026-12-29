@@ -1,0 +1,33 @@
+/// Decides when to ask the backup provider and when to give up, from elapsed time alone.
+namespace dicte.race
+
+/// A healthy provider answers in 0.2 to 0.5 s, so silence past this point gets a second request.
+const HEDGE_MS: u64 = 700
+
+@derive(Copy)
+pub struct Race { pub asked: u64 = 0, pub failed: u64 = 0 }
+
+@derive(Copy, Eq)
+pub enum Step { Wait, Ask, GiveUp }
+
+/// `elapsed` counts from the first request, `size` is the dictation's length in bytes.
+pub fn step(r: Race, elapsed: u64, size: u64, providers: u64) -> Step {
+    if elapsed > 2500 + size * 2 { return .GiveUp }
+    if r.asked < providers && (r.asked == r.failed || elapsed > HEDGE_MS * r.asked) { return .Ask }
+    if r.failed == providers { return .GiveUp }
+    .Wait
+}
+
+test "asks one provider, then the backup once the first is slow or has failed" {
+    assert step(Race {}, 0, 100, 2) == .Ask
+    assert step(Race { asked: 1 }, 300, 100, 2) == .Wait
+    assert step(Race { asked: 1 }, 701, 100, 2) == .Ask
+    assert step(Race { asked: 1, failed: 1 }, 50, 100, 2) == .Ask
+}
+
+test "gives up when all failed or time is out" {
+    assert step(Race { asked: 2, failed: 1 }, 900, 100, 2) == .Wait
+    assert step(Race { asked: 2, failed: 2 }, 900, 100, 2) == .GiveUp
+    assert step(Race { asked: 2 }, 2701, 100, 2) == .GiveUp
+    assert step(Race {}, 0, 100, 0) == .GiveUp
+}

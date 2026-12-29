@@ -1,0 +1,16 @@
+Package {
+    name: "dicte"
+    version: "0.1.0"
+    entry: "dicte.main"
+    ffi: Ffi {
+        symbols: ["mac_*"]
+        macos: Link {
+            c_sources: ["native/mac.m"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            lib_dirs: ["vendor/lib"]
+            libs: ["transcribe", "ggml", "ggml-cpu", "ggml-metal", "ggml-base", "c++"]
+            frameworks: ["AppKit", "AVFoundation", "Accelerate", "Foundation", "Metal", "MetalKit", "QuartzCore", "CoreGraphics", "ApplicationServices"]
+        }
+    }
+}

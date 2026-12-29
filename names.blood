@@ -1,0 +1,66 @@
+/// The user's own names. One line of `mots.txt` is a name, or a name and what is heard instead
+/// of it: `Handy = Andy, Andi`.
+namespace dicte.names
+
+pub struct Name { pub name: str, pub heard: Vec<str> }
+
+pub fn parse(text: str) -> Vec<Name> {
+    let out: Vec<Name> = []
+    for line in text.lines() {
+        let parts = line.split("=")
+        let name = parts[0].trim().clone()
+        if name.is_empty() { continue }
+        let heard: Vec<str> = []
+        if parts.len() > 1 {
+            for h in parts[1].split(",") { if !h.trim().is_empty() { heard.push(h.trim().clone()) } }
+        }
+        out.push(Name { name, heard })
+    }
+    out
+}
+
+/// The names alone, for the prompt.
+pub fn list(names: Vec<Name>) -> str {
+    let all: Vec<str> = []
+    for n in names { all.push(n.name.clone()) }
+    std.text.join(all, ", ")
+}
+
+/// Letters, digits and every byte of an accented letter.
+fn in_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b > 127
+}
+
+fn replace_word(text: str, from: str, to: str) -> str {
+    let out = ""
+    let done: u64 = 0
+    let search: u64 = 0
+    while (try text.find_from(from, search)).ok() is .Some(i) {
+        let end = i + from.len()
+        let whole = (i == 0 || !in_word(text.byte(i - 1))) && (end == text.len() || !in_word(text.byte(end)))
+        if whole {
+            out.push(text[done..i])
+            out.push(to)
+            done = end
+        }
+        search = end
+    }
+    out.push(text[done..text.len()])
+    out
+}
+
+pub fn fix(text: str, names: Vec<Name>) -> str {
+    let out = text.clone()
+    for n in names {
+        for h in n.heard { out = replace_word(out, h, n.name) }
+    }
+    out
+}
+
+test "replaces whole heard words only" {
+    let n = parse("Handy = Andy, Andi\n\nRaycast\n")
+    assert list(n) == "Handy, Raycast"
+    assert fix("Andy, l'Andi et Andyman. Sandy ? Andy", n) == "Handy, l'Handy et Andyman. Sandy ? Handy"
+    assert fix("Andyé", n) == "Andyé"
+    assert fix("", n) == ""
+}

@@ -1,0 +1,270 @@
+/// Dicte: hold ⌃⌥, speak, release, and the cleaned text is pasted.
+namespace dicte
+
+/// `native/mac.m`. Results arrive as events from `next` and are read with `take`.
+extern service Mac {
+    fn init(ui: bool) = "mac_init"
+    fn next(ms: u32, mut ident: u64, ui: bool) -> u32 = "mac_next"
+    fn now() -> u64 = "mac_now"
+    fn log(line: [u8]) = "mac_log"
+    fn words(mut out: [u8]) -> u64 = "mac_words"
+    fn close() = "mac_close"
+    fn history(line: [u8]) = "mac_history"
+    fn audio_start() -> bool = "mac_audio_start"
+    fn audio_stop() = "mac_audio_stop"
+    fn audio_hold() = "mac_audio_hold"
+    fn audio_file(path: [u8]) -> bool = "mac_audio_file"
+    fn audio_ms() -> u64 = "mac_audio_ms"
+    fn levels(from_ms: u64, mut out: [f32]) -> u64 = "mac_levels"
+    fn stt_load(path: [u8]) = "mac_stt_load"
+    fn stt(ident: u64, from_ms: u64, to_ms: u64) = "mac_stt"
+    fn key(name: [u8]) -> bool = "mac_key"
+    fn warm(url: [u8], key: [u8]) = "mac_warm"
+    fn send(ident: u64, url: [u8], key: [u8], body: [u8]) = "mac_post"
+    fn status(ident: u64) -> i32 = "mac_status"
+    fn take(ident: u64, mut out: [u8]) -> u64 = "mac_take"
+    fn paste(text: [u8]) = "mac_paste"
+    fn overlay(state: u32) = "mac_overlay"
+    fn overlay_level(level: f32) = "mac_overlay_level"
+}
+
+const PRESS: u32 = 1
+const RELEASE: u32 = 2
+const CANCEL: u32 = 3
+const QUIT: u32 = 4
+const STT: u32 = 5
+const HTTP: u32 = 6
+const READY: u32 = 7
+
+/// A press shorter than this keeps listening until the next press, for hands-free dictation.
+const TAP_MS: u64 = 300
+/// Identifiers: `session * SLOTS + slot`. Speech pieces use the low slots, providers the high ones.
+const SLOTS: u64 = 1000
+const PROVIDER_SLOT: u64 = 900
+
+@derive(Copy, Eq)
+enum State { Idle, Listening, Transcribing, Cleaning }
+
+@derive(std.Json)
+struct Entry { raw: str, clean: str, by: str, audio_ms: u64, stt_ms: u64, clean_ms: u64 }
+
+struct App {
+    /// Reads a recording and prints, instead of the microphone and the front app.
+    offline: bool
+    whole: bool
+    providers: Vec<clean.Provider>
+    state: State = .Idle
+    session: u64 = 0
+    pressed: u64 = 0
+    hands_free: bool = false
+    released: u64 = 0
+    audio_ms: u64 = 0
+    /// Where the piece being spoken starts.
+    piece_ms: u64 = 0
+    pieces: Vec<str> = []
+    waiting: u64 = 0
+    raw: str = ""
+    names: Vec<names.Name> = []
+    raw_at: u64 = 0
+    race: race.Race = race.Race {}
+    /// The offline result.
+    printed: str = ""
+}
+
+fn take_text(ident: u64) -> str needs { Mac } {
+    let buf: Vec<u8> = Vec.filled(262_144, 0)
+    let n = Mac.take(ident, mut buf)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => { Mac.log("a result is not UTF-8"); "" } }
+}
+
+/// The user's own names, read again at each dictation so an edit applies at once.
+fn own_names() -> Vec<names.Name> needs { Mac } {
+    let buf: Vec<u8> = Vec.filled(8192, 0)
+    let n = Mac.words(mut buf)
+    let text = try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => { Mac.log("mots.txt is not UTF-8"); "" } }
+    names.parse(text)
+}
+
+fn levels_from(ms: u64) -> Vec<f32> needs { Mac } {
+    let buf: Vec<f32> = Vec.filled(45_000, 0.0)
+    let n = Mac.levels(ms, mut buf)
+    buf.slice(0, n)
+}
+
+fn App.idle(mut a: App) needs { Mac } {
+    a.state = .Idle
+    if !a.offline {
+        Mac.audio_stop()
+        Mac.overlay(0)
+    }
+}
+
+fn App.start(mut a: App) needs { Mac } {
+    a.session += 1
+    a.pressed = Mac.now()
+    a.hands_free = false
+    a.piece_ms = 0
+    a.pieces = []
+    a.waiting = 0
+    a.race = race.Race {}
+    a.names = own_names()
+    if !a.offline {
+        Mac.audio_hold()
+        if !Mac.audio_start() {
+            Mac.log("microphone unavailable")
+            Mac.overlay(3)
+            return
+        }
+        Mac.overlay(1)
+        Mac.log("listening, microphone ready in ${Mac.now() - a.pressed} ms")
+    }
+    a.state = .Listening
+    for p in a.providers { Mac.warm(p.url, p.name) }
+}
+
+/// Sends the audio from the last cut up to `to_ms` to the speech model.
+fn App.piece(mut a: App, to_ms: u64) needs { Mac } {
+    let slot = a.pieces.len()
+    a.pieces.push("")
+    a.waiting += 1
+    Mac.stt(a.session * SLOTS + slot, a.piece_ms, to_ms)
+    a.piece_ms = to_ms
+}
+
+fn App.finish(mut a: App) needs { Mac } {
+    a.released = Mac.now()
+    a.audio_ms = Mac.audio_ms()
+    a.state = .Transcribing
+    if !a.offline { Mac.overlay(2) }
+    // A silent tail would make the speech model invent words.
+    if cut.peak(levels_from(a.piece_ms)) > cut.SILENCE { a.piece(a.audio_ms) }
+    a.maybe_clean()
+}
+
+fn App.maybe_clean(mut a: App) needs { Mac } {
+    if a.state != .Transcribing || a.waiting > 0 { return }
+    let said: Vec<str> = []
+    for p in a.pieces { if !p.is_empty() { said.push(p.clone()) } }
+    a.raw = names.fix(std.text.join(said, " "), a.names)
+    a.raw_at = Mac.now()
+    if a.raw.is_empty() {
+        Mac.log("nothing heard")
+        a.idle()
+        return
+    }
+    a.state = .Cleaning
+    a.advance()
+}
+
+/// Moves the cleanup on: ask the next provider, wait, or fall back to the raw text.
+fn App.advance(mut a: App) needs { Mac } {
+    match race.step(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len()) {
+        .Wait => {}
+        .GiveUp => a.deliver(a.raw.clone(), "brut")
+        .Ask => {
+            let p = a.providers[a.race.asked].clone()
+            Mac.send(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p.url, p.name, clean.request(p.model, names.list(a.names), a.raw))
+            a.race.asked += 1
+        }
+    }
+}
+
+fn App.answered(mut a: App, ident: u64) needs { Mac } {
+    let status = Mac.status(ident)
+    let body = take_text(ident)
+    if ident / SLOTS != a.session || a.state != .Cleaning { return }
+    let name = a.providers[ident % SLOTS - PROVIDER_SLOT].name.clone()
+    match clean.accept(status, body, a.raw) {
+        .Some(text) => a.deliver(text, name)
+        .None => {
+            Mac.log("$name refused, status $status")
+            a.race.failed += 1
+            a.advance()
+        }
+    }
+}
+
+fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
+    let done = Mac.now()
+    let e = Entry {
+        raw: a.raw.clone(), clean: text.clone(), by: by.clone(), audio_ms: a.audio_ms
+        stt_ms: a.raw_at - a.released, clean_ms: done - a.raw_at
+    }
+    let line = std.json.encode(e)
+    if a.offline {
+        a.state = .Idle
+        a.printed = line
+        return
+    }
+    Mac.paste(text)
+    Mac.log("pasted ${Mac.now() - a.released} ms after release: ${a.audio_ms} ms of audio in ${a.pieces.len()} pieces, speech ${e.stt_ms} ms, cleanup ${e.clean_ms} ms by $by")
+    Mac.history(line)
+    a.idle()
+}
+
+/// While the user speaks: grow the overlay's dot and transcribe each phrase that ended in a pause.
+fn App.listen(mut a: App) needs { Mac } {
+    let levels = levels_from(a.piece_ms)
+    let n = levels.len()
+    if !a.offline && n > 0 { Mac.overlay_level(levels[n - 1]) }
+    if a.whole { return }
+    if cut.at(levels) is .Some(frame) { a.piece(a.piece_ms + frame * cut.FRAME_MS) }
+}
+
+fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
+    if kind == PRESS {
+        if a.state == .Idle { a.start() } else if a.state == .Listening { a.finish() }
+    } else if kind == RELEASE && a.state == .Listening {
+        if !a.offline && !a.hands_free && Mac.now() - a.pressed < TAP_MS { a.hands_free = true } else if !a.hands_free { a.finish() }
+    } else if kind == CANCEL && a.state != .Idle && !(a.hands_free && ident == 1) {
+        Mac.log("cancelled")
+        a.idle()
+    } else if kind == STT {
+        let text = take_text(ident)
+        if ident / SLOTS != a.session { return }
+        a.pieces[ident % SLOTS] = text
+        a.waiting -= 1
+        a.maybe_clean()
+    } else if kind == HTTP {
+        a.answered(ident)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { Mac, std.sys.Host } {
+        let args = std.os.args()
+        let offline = args.len() > 0
+        Mac.init(!offline)
+        let ready: Vec<clean.Provider> = []
+        for p in clean.providers() { if Mac.key(p.name) { ready.push(p.clone()) } }
+        let home = std.sys.Env.var("HOME") ?? ""
+        Mac.stt_load(std.sys.Env.var("DICTE_MODEL") ?? "$home/Library/Application Support/Dicte/model.gguf")
+        let a = App { offline, whole: args.contains("--whole"), providers: ready }
+        let loaded = false
+        loop {
+            let ident: u64 = 0
+            let kind = Mac.next(if a.state == .Idle { 500 } else { 20 }, mut ident, !offline)
+            if kind == QUIT {
+                Mac.close()
+                return 0
+            }
+            if kind == READY {
+                loaded = ident == 1
+                Mac.log(if loaded { "speech model ready, ${a.providers.len()} providers" } else { "speech model missing" })
+                if offline {
+                    if !loaded || !Mac.audio_file(args[0]) { return 1 }
+                    a.start()
+                }
+            } else if loaded {
+                a.on(kind, ident)
+                if a.state == .Listening { a.listen() }
+                if a.state == .Cleaning { a.advance() }
+                if offline && a.state == .Idle {
+                    Mac.close()
+                    try { std.sys.Stdio.write_out("${a.printed}\n")? } catch { std.sys.IoError { .. } => return 1 }
+                    return 0
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,46 @@
+/// Finds pauses in a dictation, so finished phrases are transcribed while the user still speaks.
+namespace dicte.cut
+
+/// One level covers this many milliseconds.
+pub const FRAME_MS: u64 = 20
+/// 12 s. Cutting a dictation costs accuracy around the cut, and only a long one gains time from it.
+const MIN_FRAMES: u64 = 600
+const PAUSE_FRAMES: u64 = 30
+/// Below this level even the loudest frame is only room noise.
+pub const SILENCE: f32 = 0.003
+
+pub fn peak(levels: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for l in levels { if l > top { top = l } }
+    top
+}
+
+/// Where to cut the piece that `levels` covers: the middle of the pause it ends with, in frames.
+pub fn at(levels: [f32]) -> Option<u64> {
+    let n = levels.len()
+    if n < MIN_FRAMES { return .None }
+    let limit = std.num.max(SILENCE, peak(levels) * 0.1)
+    for l in levels[n - PAUSE_FRAMES..n] {
+        if l > limit { return .None }
+    }
+    .Some(n - PAUSE_FRAMES / 2)
+}
+
+test "cuts in the pause after a long enough phrase" {
+    let v: Vec<f32> = Vec.filled(700, 0.1)
+    assert at(v).is_none()
+    for _ in 0..30 { v.push(0.001) }
+    assert at(v) == .Some(715)
+}
+
+test "a short phrase is never cut" {
+    let v: Vec<f32> = Vec.filled(200, 0.1)
+    for _ in 0..50 { v.push(0.0) }
+    assert at(v).is_none()
+}
+
+test "a breath shorter than the pause does not cut" {
+    let v: Vec<f32> = Vec.filled(700, 0.1)
+    for _ in 0..29 { v.push(0.001) }
+    assert at(v).is_none()
+}
