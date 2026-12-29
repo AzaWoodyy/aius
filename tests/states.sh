@@ -69,4 +69,10 @@ t 1 1 1 "0:1:0 100:2:100 35000:0:0" "hands-free finishes and pastes after 30 s o
 export QUIET="1000-25000 26000-60000"
 t 1 1 1 "0:1:0 100:2:100 40000:0:0" "hands-free stays open past 31 s when speech resumes at 25 s" "mic LISTEN stt(1180 ms) stt(2780 ms)"
 t 1 1 1 "0:1:0 100:2:100 57000:0:0" "hands-free times out 30 s after resumed speech" "mic LISTEN stt(1180 ms) stt(2780 ms) CLEAN ask paste(Brut dit.) stop done"
+export QUIET=""
+export CARET_BEFORE="Bonjour" CARET_AFTER="demain" CARET_KIND="0"
+t 1 1 1 "0:1:0 1000:2:1000" "caret stitch adds spaces, lowercases mid-sentence, drops period before continuing word" "mic LISTEN CLEAN stt(1140 ms) ask paste( brut dit ) stop done"
+export CARET_BEFORE="" CARET_AFTER="" CARET_KIND="2"
+t 1 1 1 "0:1:0 1000:2:1000" "caret stitch drops trailing period in terminal" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit) stop done"
+export CARET_BEFORE="" CARET_AFTER="" CARET_KIND=""
 exit $bad

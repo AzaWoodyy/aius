@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["mac_*"]
         macos: Link {
-            c_sources: ["native/mac.m", "native/overlay.m", "native/scope.c", "native/shortcut.m", "native/controls.m", "native/settings.m"]
+            c_sources: ["native/mac.m", "native/overlay.m", "native/scope.c", "native/shortcut.m", "native/controls.m", "native/settings.m", "native/caret.m"]
             include_dirs: ["vendor/include", "native"]
             c_flags: ["-O2", "-std=c23", "-fobjc-arc"]
             lib_dirs: ["vendor/lib"]

@@ -4,6 +4,6 @@ set -eu
 cd "$(dirname "$0")/.."
 out=build/window
 mkdir -p "$out/data"
-clang -O1 -g -fsanitize=address,undefined -std=c23 -fobjc-arc -Wno-everything -Inative tests/window.m native/controls.m native/overlay.m -x c native/scope.c \
+clang -O1 -g -fsanitize=address,undefined -std=c23 -fobjc-arc -Wno-everything -Inative tests/window.m native/controls.m native/overlay.m native/caret.m -x c native/scope.c \
     -framework AppKit -framework QuartzCore -framework Carbon -framework ServiceManagement -framework AVFoundation -framework ApplicationServices -o "$out/aiuswindow"
 "$out/aiuswindow" "$out" "$out/data"

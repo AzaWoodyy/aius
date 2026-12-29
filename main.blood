@@ -31,6 +31,10 @@ extern service Mac {
     fn take(ident: u64, mut out: [u8]) -> u64 = "mac_take"
     fn paste(text: [u8]) = "mac_paste"
     fn overlay(state: u32) = "mac_overlay"
+    fn caret_probe(session: u64) = "mac_caret_probe"
+    fn caret_kind(session: u64) -> u32 = "mac_caret_kind"
+    fn caret_before(session: u64, mut out: [u8]) -> u64 = "mac_caret_before"
+    fn caret_after(session: u64, mut out: [u8]) -> u64 = "mac_caret_after"
 }
 
 const PRESS: u32 = 1
@@ -276,7 +280,10 @@ fn App.commit_finish(mut a: App) needs { Mac } {
 
 fn App.finish(mut a: App) needs { Mac } {
     a.released = Mac.now()
-    if !a.offline { Mac.overlay(CLEANING) }
+    if !a.offline {
+        Mac.overlay(CLEANING)
+        Mac.caret_probe(a.session)
+    }
     let levels = levels_from(a.piece_ms)
     a.check_draft(levels)
     if a.offline || a.draft_ms > 0 || cut.quiet_tail(levels) || Mac.audio_full() {
@@ -340,6 +347,18 @@ fn App.answered(mut a: App, ident: u64) needs { Mac } {
     }
 }
 
+fn App.fit_paste(a: App, text: str) -> str needs { Mac } {
+    let bbuf: Vec<u8> = Vec.filled(128, 0)
+    let abuf: Vec<u8> = Vec.filled(128, 0)
+    let bn = Mac.caret_before(a.session, mut bbuf)
+    let an = Mac.caret_after(a.session, mut abuf)
+    let before = try { std.text.from_utf8_slice(bbuf[0..bn])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
+    let after = try { std.text.from_utf8_slice(abuf[0..an])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
+    let kind = fit.app_kind(Mac.caret_kind(a.session))
+    let stitched = fit.stitch(before, after, kind, a.names, text)
+    if stitched.is_empty() { text.clone() } else { stitched }
+}
+
 fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
     let done = Mac.now()
     let e = Entry {
@@ -352,7 +371,7 @@ fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
         a.printed = line
         return
     }
-    Mac.paste(text)
+    Mac.paste(a.fit_paste(text))
     Mac.log("pasted ${Mac.now() - a.released} ms after release: ${a.audio_ms} ms of audio in ${a.pieces.len()} pieces, speech ${e.stt_ms} ms, cleanup ${e.clean_ms} ms by $by")
     Mac.history(line)
     a.finish_session(PASTED)

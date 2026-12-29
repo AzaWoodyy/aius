@@ -121,4 +121,13 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
   ck("overlay picks upper display when mouse sits on its top edge maxY",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(500,2340))==2);
   ck("overlay keeps primary display when mouse sits on its top edge maxY",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(500,900))==0);
   ck("overlay falls back to mouse display when AX window is offscreen",overlay_pick_screen(sc,3,true,CGRectMake(9000,9000,400,400),NSMakePoint(500,1200))==2);}
+ {ck("caret classifies AXSearchField as Search even in Code app",caret_classify_app(@"dev.zed.Zed",@"AXSearchField")==CARET_SEARCH);
+  ck("caret classifies Raycast and Spotlight as Search",caret_classify_app(@"com.raycast.macos",nil)==CARET_SEARCH&&caret_classify_app(@"com.apple.Spotlight",nil)==CARET_SEARCH);
+  ck("caret classifies Warp and Terminal as Terminal",caret_classify_app(@"dev.warp.Warp-Stable",nil)==CARET_TERMINAL&&caret_classify_app(@"com.apple.Terminal",nil)==CARET_TERMINAL);
+  ck("caret classifies Zed, Cursor, and JetBrains as Code",caret_classify_app(@"dev.zed.Zed",nil)==CARET_CODE&&caret_classify_app(@"com.todesktop.230313mzl4w4u92",nil)==CARET_CODE&&caret_classify_app(@"com.jetbrains.intellij",nil)==CARET_CODE);
+  ck("caret classifies Slack and nil as Prose",caret_classify_app(@"com.tinyspeck.slackmacgap",nil)==CARET_PROSE&&caret_classify_app(nil,nil)==CARET_PROSE);
+  NSString *cb=nil,*ca=nil;
+  caret_split_window(@"Bonjour monde",7,&cb,&ca);ck("caret splits UTF-16 window at caret",([cb isEqual:@"Bonjour"]&&[ca isEqual:@" monde"]));
+  // Split right inside a UTF-16 surrogate pair (😀 = 0xD83D 0xDE00) must trim lone surrogates cleanly.
+  NSString *em=@"a\U0001F600b";caret_split_window(em,2,&cb,&ca);ck("caret trims lone surrogates on split",([cb isEqual:@"a"]&&[ca isEqual:@"b"]));}
  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];printf("%d failed\n",bad);return bad;}}

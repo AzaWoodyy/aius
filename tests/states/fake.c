@@ -24,6 +24,12 @@ int32_t mac_status(uint64_t id) { return 200; }
 size_t mac_take(uint64_t id, uint8_t *o, size_t cap) { const char *t = id % 1000000 >= 900000 ? "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"Brut dit.\"}}]}" : "euh brut dit"; memcpy(o, t, strlen(t)); return strlen(t); }
 void mac_paste(const uint8_t *p, size_t n) { printf("paste(%.*s) ", (int)n, p); }
 void mac_overlay(uint32_t s) { say((const char *[]){"hide", "LISTEN", "CLEAN", "BLOCKED", "done", "MISSING", "LOAD"}[s]); }
+static uint64_t probed_session;
+void mac_caret_probe(uint64_t s) { probed_session = s; }
+uint32_t mac_caret_kind(uint64_t s) { const char *k = getenv("CARET_KIND"); return (s == probed_session && k && *k) ? (uint32_t)atoi(k) : 0; }
+static size_t env_copy(uint64_t s, const char *name, uint8_t *o, size_t cap) { if (s != probed_session) return 0; const char *v = getenv(name); if (!v) return 0; size_t n = strlen(v); if (n > cap) n = cap; memcpy(o, v, n); return n; }
+size_t mac_caret_before(uint64_t s, uint8_t *o, size_t cap) { return env_copy(s, "CARET_BEFORE", o, cap); }
+size_t mac_caret_after(uint64_t s, uint8_t *o, size_t cap) { return env_copy(s, "CARET_AFTER", o, cap); }
 uint32_t mac_next(uint32_t ms, uint64_t *id, bool ui) {
     if (!ready) { ready = true; *id = 1; return 7; }
     uint64_t until = now + ms, t; unsigned k; unsigned long long i; int used;

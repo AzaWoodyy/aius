@@ -1,0 +1,326 @@
+/// Local caret-seam stitcher: adapts a dictated snippet to text around the cursor with zero cloud calls.
+namespace aius.fit
+
+@derive(Copy, Eq)
+pub enum AppKind { Prose, Search, Terminal, Code }
+
+pub fn app_kind(raw: u32) -> AppKind {
+    match raw {
+        1 => .Search
+        2 => .Terminal
+        3 => .Code
+        _ => .Prose
+    }
+}
+
+fn is_hspace(c: u32) -> bool { c == ' ' || c == '\t' || c == 0x00A0 || c == 0x202F }
+
+fn is_space(c: u32) -> bool { is_hspace(c) || c == '\n' || c == '\r' }
+
+fn is_word_scalar(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (c >= 0x00C0 && c <= 0x024F && c != 0x00D7 && c != 0x00F7)
+}
+
+fn is_no_leading_space_after(c: u32) -> bool {
+    is_space(c) || c == '(' || c == '[' || c == '{' || c == '"' || c == '\'' || c == 0x2019 || c == 0x2018 || c == 0x201C || c == 0x00AB || c == '/' || c == '`'
+}
+
+fn is_sentence_break(c: u32) -> bool {
+    c == '.' || c == '!' || c == '?' || c == ':' || c == '\n' || c == '\r' || c == 0x2026 || c == '"' || c == 0x00AB || c == 0x201C
+}
+
+fn first_scalar(s: str) -> Option<u32> {
+    for c in s.chars() { return .Some(c) }
+    .None
+}
+
+fn last_scalar(s: str) -> Option<u32> {
+    let last: Option<u32> = .None
+    for c in s.chars() { last = .Some(c) }
+    last
+}
+
+fn first_non_hspace(s: str) -> Option<u32> {
+    for c in s.chars() { if !is_hspace(c) { return .Some(c) } }
+    .None
+}
+
+fn last_non_hspace(s: str) -> Option<u32> {
+    let last: Option<u32> = .None
+    for c in s.chars() { if !is_hspace(c) { last = .Some(c) } }
+    last
+}
+
+fn lower_scalar(c: u32) -> u32 {
+    if (c >= 'A' && c <= 'Z') || (c >= 0x00C0 && c <= 0x00D6) || (c >= 0x00D8 && c <= 0x00DE) { c + 32 }
+    else if c == 0x0152 { 0x0153 }
+    else if c == 0x0178 { 0x00FF }
+    else { c }
+}
+
+fn is_upper_scalar(c: u32) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 0x00C0 && c <= 0x00D6) || (c >= 0x00D8 && c <= 0x00DE) || c == 0x0152 || c == 0x0178
+}
+
+fn is_proper_noun(word: str) -> bool {
+    match word {
+        "I" | "Paris" | "France" | "Lyon" | "Marseille" | "Europe" | "London" | "Apple" | "Google" |
+        "Claude" | "Gemini" | "Python" | "Rust" | "Blood" | "Slack" | "Linear" | "Figma" | "Notion" |
+        "Xcode" | "Safari" | "Chrome" | "Electron" | "Whisper" | "Cerebras" | "Groq" | "Raycast" |
+        "Paul" | "Julie" | "Anouk" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" |
+        "Saturday" | "Sunday" => true,
+        _ => false,
+    }
+}
+
+fn in_user_names(tok: str, user_names: [aius.names.Name]) -> bool {
+    let n = tok.len()
+    for entry in user_names {
+        let w = entry.name
+        if w.len() == n && w == tok { return true }
+        if w.len() > n && w.byte(n) == ' ' && w[0..n] == tok { return true }
+    }
+    false
+}
+
+/// First token up to whitespace or boundary punctuation, preserving path/code chars (`/`, `\`, `_`, `.`, `:`).
+fn first_token(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if is_space(c) || c == ',' || c == ';' || c == '!' || c == '?' || c == ')' || c == ']' || c == '"' || c == '\'' || c == 0x2019 || c == '-' { break }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+fn keep_capital(s: str, user_names: [aius.names.Name]) -> bool {
+    let raw = first_token(s)
+    let tok = raw.trim_bytes(|b| b == '.').clone()
+    if tok.is_empty() || is_proper_noun(tok) || in_user_names(tok, user_names) { return true }
+    let idx: u64 = 0
+    for c in tok.chars() {
+        if c == '/' || c == '\\' || c == '_' || c == '.' || c == ':' { return true }
+        if idx > 0 && is_upper_scalar(c) { return true }
+        idx += 1
+    }
+    false
+}
+
+/// Lowercases only the first Unicode scalar in O(1) without re-encoding the rest of the string.
+fn lower_first(s: str) -> str {
+    if s.is_empty() { return "" }
+    let b0 = s.byte(0)
+    if b0 < 0x80 {
+        if b0 < 'A' || b0 > 'Z' { return s.clone() }
+        let out = ""
+        std.text.push_scalar(mut out, (b0 + 32).to_u32())
+        if s.len() > 1 { out.push(s[1..s.len()]) }
+        return out
+    }
+    let first = match first_scalar(s) {
+        .Some(c) => c
+        .None => return ""
+    }
+    let low = lower_scalar(first)
+    if low == first { return s.clone() }
+    let step: u64 = if b0 < 0xE0 { 2 } else if b0 < 0xF0 { 3 } else { 4 }
+    let out = ""
+    std.text.push_scalar(mut out, low)
+    if step < s.len() { out.push(s[step..s.len()]) }
+    out
+}
+
+/// A markdown bullet, quote, or heading prefix at the start of the current line (e.g. `- `, `• `, `## `, `> `).
+fn is_line_prefix(before: str) -> bool {
+    let line_start: u64 = 0
+    for i in 0..before.len() {
+        let b = before.byte(i)
+        if b == '\n' || b == '\r' { line_start = i + 1 }
+    }
+    let tail = before[line_start..before.len()]
+    let seen_marker = false
+    let seen_space = false
+    let is_hash = false
+    for c in tail.chars() {
+        if !seen_marker {
+            if is_hspace(c) { continue }
+            if c == '-' || c == '*' || c == '>' || c == '#' || c == 0x2022 {
+                seen_marker = true
+                is_hash = c == '#'
+            } else {
+                return false
+            }
+        } else if !seen_space {
+            if is_hash && c == '#' { continue }
+            if is_hspace(c) { seen_space = true } else { return false }
+        } else if !is_hspace(c) {
+            return false
+        }
+    }
+    seen_marker && seen_space
+}
+
+fn is_mid_sentence(before: str) -> bool {
+    if is_line_prefix(before) { return false }
+    if last_non_hspace(before) is .Some(c) { !is_sentence_break(c) } else { false }
+}
+
+fn is_single_sentence(s: str) -> bool {
+    !s.contains(". ") && !s.contains("! ") && !s.contains("? ") && !s.contains("\n")
+}
+
+fn is_short_single_phrase(s: str) -> bool {
+    if !is_single_sentence(s) { return false }
+    let words: u64 = 0
+    let in_word = false
+    for c in s.chars() {
+        if is_space(c) { in_word = false }
+        else if !in_word {
+            words += 1
+            if words > 10 { return false }
+            in_word = true
+        }
+    }
+    true
+}
+
+fn inside_delim(before: str, after: str) -> bool {
+    let open = if last_non_hspace(before) is .Some(c) { c == '(' || c == '[' || c == '"' || c == '`' || c == 0x00AB || c == 0x201C } else { false }
+    let close = if first_non_hspace(after) is .Some(c) { c == ')' || c == ']' || c == '"' || c == '`' || c == 0x00BB || c == 0x201D } else { false }
+    open || close
+}
+
+fn continues_after(after: str) -> bool {
+    if first_non_hspace(after) is .Some(c) { c != '\n' && c != '\r' && !is_upper_scalar(c) } else { false }
+}
+
+fn should_drop_period(before: str, after: str, app_kind: AppKind, s: str) -> bool {
+    if s.len() <= 1 || !s.ends_with(".") || s.ends_with("..") { return false }
+    match app_kind {
+        .Search | .Terminal => is_single_sentence(s)
+        .Prose | .Code => is_short_single_phrase(s) && (inside_delim(before, after) || continues_after(after))
+    }
+}
+
+fn has_non_ascii(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) >= 0x80 { return true } }
+    false
+}
+
+fn normalize_dev_typography(s: str) -> str {
+    if !has_non_ascii(s) { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        let mapped: u32 = match c {
+            0x202F | 0x00A0 => 0x20
+            0x2019 | 0x2018 => 0x27
+            0x201C | 0x201D => 0x22
+            _ => c
+        }
+        std.text.push_scalar(mut out, mapped)
+    }
+    out
+}
+
+pub fn stitch(before: str, after: str, kind: AppKind, user_names: [aius.names.Name], text: str) -> str {
+    let t = text.trim().clone()
+    if t.is_empty() { return "" }
+    if kind == .Terminal || kind == .Code { t = normalize_dev_typography(t) }
+    if should_drop_period(before, after, kind, t) { t = t[0..t.len() - 1].clone() }
+    if is_mid_sentence(before) && !keep_capital(t, user_names) { t = lower_first(t) }
+    let need_lead = if last_scalar(before) is .Some(b) {
+        let starts_punct = if first_scalar(t) is .Some(fc) { fc == ',' || fc == '.' || fc == ')' || fc == ']' || fc == '}' } else { false }
+        !is_no_leading_space_after(b) && !starts_punct
+    } else { false }
+    let need_trail = if first_scalar(after) is .Some(a) {
+        let ends_open = if last_scalar(t) is .Some(lc) { is_no_leading_space_after(lc) } else { true }
+        is_word_scalar(a) && !ends_open
+    } else { false }
+    if !need_lead && !need_trail { return t }
+    let out = ""
+    if need_lead { out.push(" ") }
+    out.push(t)
+    if need_trail { out.push(" ") }
+    out
+}
+
+// ---- unit tests ----
+
+test "empty and standalone inputs behave identically to verbatim paste" {
+    let none: Vec<aius.names.Name> = []
+    assert stitch("Bonjour", "monde", .Prose, none, "") == ""
+    assert stitch("Bonjour", "monde", .Prose, none, "   \n\t ") == ""
+    assert stitch("", "", .Prose, none, "Bonjour tout le monde.") == "Bonjour tout le monde."
+}
+
+test "leading and trailing spaces around words, punctuation, and French elisions" {
+    let none: Vec<aius.names.Name> = []
+    assert stitch("Bonjour", "", .Prose, none, "Tout le monde.") == " tout le monde."
+    assert stitch("Bonjour.", "", .Prose, none, "Comment ça va ?") == " Comment ça va ?"
+    assert stitch("Super !", "", .Prose, none, "On y va.") == " On y va."
+    assert stitch("Prêt ?", "", .Prose, none, "Allons-y.") == " Allons-y."
+    assert stitch("Résumé :", "", .Prose, none, "Tout est vert.") == " Tout est vert."
+    assert stitch("Bonjour ", "", .Prose, none, "Les amis.") == "les amis."
+    assert stitch("Ligne 1\n", "", .Prose, none, "Ligne 2.") == "Ligne 2."
+    assert stitch("C'est l'", "", .Prose, none, "Utilisateur principal.") == "utilisateur principal."
+    assert stitch("C’est l’", "", .Prose, none, "Équipe produit.") == "équipe produit."
+    assert stitch("voir (", ")", .Prose, none, "La section suivante.") == "la section suivante"
+    assert stitch("Je veux", "demain", .Prose, none, "Appeler le client.") == " appeler le client "
+    assert stitch("Je veux ", " demain", .Prose, none, "Appeler le client.") == "appeler le client"
+    assert stitch("Je veux ", ", demain", .Prose, none, "Appeler le client.") == "appeler le client"
+    assert stitch("Bonjour", "", .Prose, none, ", tout va bien.") == ", tout va bien."
+    assert stitch("C'est ", "évident", .Prose, none, "Tout à fait.") == "tout à fait "
+}
+
+test "mid-sentence casing preserves acronyms, proper nouns, user dictionary, and code tokens" {
+    let none: Vec<aius.names.Name> = []
+    let dict = aius.names.parse("Kerguelen\nClaude Code\nkubectl\n")
+    assert stitch("On doit ", "", .Prose, none, "Écrire les tests.") == "écrire les tests."
+    assert stitch("Un ", "", .Prose, none, "Œil attentif.") == "œil attentif."
+    assert stitch("Utilise l'", "", .Prose, none, "API REST.") == "API REST."
+    assert stitch("and then ", "", .Prose, none, "I'm ready.") == "I'm ready."
+    assert stitch("On part à ", "", .Prose, none, "Paris demain.") == "Paris demain."
+    assert stitch("On visite ", "", .Prose, dict, "Kerguelen demain.") == "Kerguelen demain."
+    assert stitch("Lance ", "", .Prose, dict, "Claude Code ici.") == "Claude Code ici."
+    assert stitch("Lance ", "", .Prose, dict, "Kubectl get pods.") == "kubectl get pods."
+    assert stitch("Utilise ", "", .Code, none, "TypeScript strict.") == "TypeScript strict."
+    assert stitch("Ouvre ", "", .Code, none, "README.md.") == "README.md."
+    assert stitch("Utilise ", "", .Prose, none, "L'API.") == "l'API."
+}
+
+test "markdown bullets and headings keep initial capital" {
+    let none: Vec<aius.names.Name> = []
+    assert stitch("- ", "", .Prose, none, "Vérifier les tests.") == "Vérifier les tests."
+    assert stitch("Ligne 1\n  - ", "", .Prose, none, "Corriger le bug.") == "Corriger le bug."
+    assert stitch("## ", "", .Prose, none, "Architecture.") == "Architecture."
+    assert stitch("> ", "", .Prose, none, "Note importante.") == "Note importante."
+    assert stitch("• ", "", .Prose, none, "Premier point.") == "Premier point."
+    assert stitch("mot - ", "", .Prose, none, "Suite ici.") == "suite ici."
+}
+
+test "trailing period handling in search, terminal, quotes, and multiline text" {
+    let none: Vec<aius.names.Name> = []
+    assert stitch("", "", .Search, none, "Météo Paris.") == "Météo Paris"
+    assert stitch("", "", .Search, none, "Comment compiler Blood ?") == "Comment compiler Blood ?"
+    assert stitch("", "", .Terminal, none, "git status.") == "git status"
+    assert stitch("git ", "", .Terminal, none, "Checkout main.") == "checkout main"
+    assert stitch("", "", .Terminal, none, "cd ..") == "cd .."
+    assert stitch("", "", .Terminal, none, ".") == "."
+    // Multi-sentence AI prompts in a terminal keep their final period.
+    assert stitch("", "", .Terminal, none, "Vérifie les logs. Ensuite lance les tests.") == "Vérifie les logs. Ensuite lance les tests."
+    assert stitch("git commit -m \"", "\"", .Terminal, none, "Fix paste race.") == "Fix paste race"
+    // Next line starting with lowercase must NOT strip line 1's period.
+    assert stitch("Point 1 : ", "\nsuite en minuscule", .Prose, none, "Fait.") == "Fait."
+    assert stitch("Note (\n", "\n)", .Prose, none, "Fait.") == "Fait."
+    // Multi-sentence and >10 word inserts keep their final period.
+    assert stitch("Voici ", "ensuite", .Prose, none, "On teste. Puis on livre.") == "on teste. Puis on livre. "
+    assert stitch("Note ", "suite", .Prose, none, "Un deux trois quatre cinq six sept huit neuf dix onze.") == "un deux trois quatre cinq six sept huit neuf dix onze. "
+}
+
+test "ASCII-safe typography normalization is scoped to terminal and code only" {
+    let none: Vec<aius.names.Name> = []
+    assert stitch("", "", .Terminal, none, "echo hello\u{202F}:\u{00A0}world.") == "echo hello : world"
+    assert stitch("let msg = \"", "\"", .Code, none, "C’est\u{00A0}bon.") == "C'est bon"
+    assert stitch("", "", .Code, none, "foo(“bar”)\u{202F};") == "foo(\"bar\") ;"
+    assert stitch("", "", .Prose, none, "C’est génial\u{202F}!") == "C’est génial\u{202F}!"
+}

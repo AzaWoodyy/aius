@@ -42,3 +42,8 @@ void key_save(NSString *service, NSString *key, void (^done)(NSString *why));
 
 enum { PAGE_GENERAL, PAGE_DICTIONARY, PAGE_HISTORY, PAGE_CLEANUP };
 void settings_open(NSInteger page);
+
+/// App kinds shared with `fit.blood`.
+enum { CARET_PROSE = 0, CARET_SEARCH = 1, CARET_TERMINAL = 2, CARET_CODE = 3 };
+uint32_t caret_classify_app(NSString *bundle_id, NSString *subrole);
+void caret_split_window(NSString *chunk, NSUInteger before_units, NSString **out_before, NSString **out_after);
