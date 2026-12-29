@@ -371,6 +371,18 @@ void mac_paste(const uint8_t *p, size_t n) {
 // Opening the app again while it runs.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v { settings_open(PAGE_GENERAL); return NO; }
 @end
+/// The app's icon without its margin, which would leave it tiny in the menu bar.
+static NSImage *bar_icon(void) {
+    NSImage *icon = [NSImage imageNamed:@"Aius"] ?: [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:nil];
+    NSImage *small = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect r) {
+        CGFloat margin = r.size.width * 87 / 850; // in the 1024 pixels of the icon, the plate takes 850
+        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
+        [icon drawInRect:NSInsetRect(r, -margin, -margin)];
+        return YES;
+    }];
+    small.accessibilityDescription = @"Aius";
+    return small;
+}
 static Menu *menu_target;
 static NSStatusItem *item;
 
@@ -403,7 +415,7 @@ void mac_init(bool ui) {
     menu_target = [Menu new];
     NSApp.delegate = menu_target;
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
-    item.button.image = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Aius"];
+    item.button.image = bar_icon();
     NSMenu *m = [NSMenu new];
     m.delegate = menu_target;
     [m addItemWithTitle:@"Aius" action:nil keyEquivalent:@""];
