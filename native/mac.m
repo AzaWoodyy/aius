@@ -233,6 +233,35 @@ static float *pcm_chunks[MAX_CHUNKS];
 static bool pcm_reusable[MAX_CHUNKS];
 static uint64_t pcm_len;
 
+// Incremental multi-band adaptive VAD (protected by audio_lock): 100 Hz HPF + 4 kHz fricative band + 1 s min-stat floor.
+enum { VAD_FRAME = 320, VAD_MAX_FRAMES = 45000, VAD_FLOOR_WIN = 50 };
+typedef struct { float b0, b1, b2, a1, a2, z1, z2; } Biquad;
+static Biquad vad_hp1, vad_hp2, vad_fric;
+static float vad_levels[VAD_MAX_FRAMES];
+static uint64_t vad_frames;
+static float vad_floor_ring[VAD_FLOOR_WIN];
+static uint64_t vad_floor_n;
+static int vad_consec;
+
+static Biquad make_hpf(float fs, float fc, float q) {
+    float w0 = 2.0f * (float)M_PI * fc / fs, c = cosf(w0), s = sinf(w0), alpha = s / (2.0f * q), a0 = 1.0f + alpha;
+    return (Biquad){(1.0f + c) / (2.0f * a0), -(1.0f + c) / a0, (1.0f + c) / (2.0f * a0), -2.0f * c / a0, (1.0f - alpha) / a0, 0, 0};
+}
+static inline float bq_step(Biquad *b, float x) {
+    float y = b->b0 * x + b->z1;
+    b->z1 = b->b1 * x - b->a1 * y + b->z2;
+    b->z2 = b->b2 * x - b->a2 * y;
+    return y;
+}
+static void vad_reset_locked(void) {
+    vad_hp1 = make_hpf(PCM_RATE, 100.0f, 0.70710678f);
+    vad_hp2 = make_hpf(PCM_RATE, 100.0f, 0.70710678f);
+    vad_fric = make_hpf(PCM_RATE, 4000.0f, 0.70710678f);
+    vad_frames = 0;
+    vad_floor_n = 0;
+    vad_consec = 0;
+}
+
 // Streaming resampler state (protected by audio_lock).
 enum { FIR_TAPS = 277, FIR_HALF = 138, RS_BUF_CAP = FIR_TAPS + 8192 };
 static double in_rate = 48000.0;
@@ -286,6 +315,7 @@ static void build_kaiser_fir(double rate_hz) {
 static void resampler_reset_locked(double rate_hz) {
     in_rate = rate_hz;
     rs_hist_n = 0;
+    vad_reset_locked();
     if (fabs(rate_hz - 16000.0) < 1.0) {
         rs_ratio = 0;
         return;
@@ -451,6 +481,38 @@ static size_t pcm_copy_range_locked(uint64_t from, uint64_t to, float *dst) {
         from += k;
     }
     return copied;
+}
+
+static void vad_advance_locked(void) {
+    float raw[VAD_FRAME], hp[VAD_FRAME], fr[VAD_FRAME];
+    while (vad_frames < VAD_MAX_FRAMES && (vad_frames + 1) * VAD_FRAME <= pcm_len) {
+        if (pcm_copy_range_locked(vad_frames * VAD_FRAME, (vad_frames + 1) * VAD_FRAME, raw) < VAD_FRAME) break;
+        for (int i = 0; i < VAD_FRAME; i++) {
+            hp[i] = bq_step(&vad_hp2, bq_step(&vad_hp1, raw[i]));
+            fr[i] = bq_step(&vad_fric, raw[i]);
+        }
+        float e_hp = 0, e_fr = 0;
+        vDSP_rmsqv(hp, 1, &e_hp, VAD_FRAME);
+        vDSP_rmsqv(fr, 1, &e_fr, VAD_FRAME);
+        float e = fmaxf(e_hp, e_fr);
+        vad_floor_ring[vad_floor_n % VAD_FLOOR_WIN] = e;
+        vad_floor_n++;
+        uint64_t m = vad_floor_n < VAD_FLOOR_WIN ? vad_floor_n : VAD_FLOOR_WIN;
+        float floor_min = vad_floor_ring[0];
+        for (uint64_t k = 1; k < m; k++) if (vad_floor_ring[k] < floor_min) floor_min = vad_floor_ring[k];
+        float thresh = fmaxf(0.0008f, floor_min * 2.5f);
+        float level = 0.0f;
+        if (e > thresh) {
+            vad_consec++;
+            // Debounce isolated 20 ms desk/keyboard clicks; lift confirmed quiet speech cleanly above cut.SILENCE (0.003).
+            if (vad_consec >= 2) level = fmaxf(e, 0.0045f);
+            else level = fminf(e, 0.002f);
+        } else {
+            vad_consec = 0;
+            level = fminf(fmaxf(0.0f, e - floor_min), 0.002f);
+        }
+        vad_levels[vad_frames++] = level;
+    }
 }
 
 static bool lid_closed(void) {
@@ -872,23 +934,16 @@ bool mac_audio_full(void) {
     return full;
 }
 
-// One DC-removed AC-RMS level per 20 ms (320 samples @ 16 kHz) from `from_ms` on.
+// One adaptive multi-band speech level per 20 ms frame from `from_ms` on (computed incrementally once per frame).
 size_t mac_levels(uint64_t from_ms, float *out, size_t cap) {
     drain_audio();
     os_unfair_lock_lock(&audio_lock);
-    const uint64_t step = PCM_RATE / 50; // 320 samples
-    uint64_t at = from_ms * PCM_RATE / 1000;
+    vad_advance_locked();
+    uint64_t f0 = from_ms / 20;
     size_t n = 0;
-    float frame[320];
-    for (; n < cap && at + step <= pcm_len; at += step) {
-        if (pcm_copy_range_locked(at, at + step, frame) < step) break;
-        float mean = 0;
-        vDSP_meanv(frame, 1, &mean, step);
-        float neg = -mean;
-        vDSP_vsadd(frame, 1, &neg, frame, 1, step);
-        float rms = 0;
-        vDSP_rmsqv(frame, 1, &rms, step);
-        out[n++] = rms;
+    if (f0 < vad_frames) {
+        n = (size_t)MIN((uint64_t)cap, vad_frames - f0);
+        memcpy(out, vad_levels + f0, n * sizeof(float));
     }
     os_unfair_lock_unlock(&audio_lock);
     return n;
@@ -1172,8 +1227,27 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     drain_audio();
     NSMutableData *pcm = nil;
     os_unfair_lock_lock(&audio_lock);
+    vad_advance_locked();
     uint64_t from = from_ms * PCM_RATE / 1000;
     uint64_t to = MIN(to_ms * PCM_RATE / 1000, pcm_len);
+    // Trim leading/trailing dead silence while keeping 120 ms (6 frames) padding on each side to protect onset/offset consonants.
+    uint64_t f0 = from / VAD_FRAME;
+    uint64_t f1 = MIN((to + VAD_FRAME - 1) / VAD_FRAME, vad_frames);
+    uint64_t first_sp = f1, last_sp = f0;
+    for (uint64_t f = f0; f < f1; f++) {
+        if (vad_levels[f] > 0.003f) {
+            if (first_sp == f1) first_sp = f;
+            last_sp = f + 1;
+        }
+    }
+    if (first_sp < f1 && last_sp > first_sp) {
+        uint64_t pad = 6;
+        uint64_t trim_f0 = first_sp > f0 + pad ? first_sp - pad : f0;
+        uint64_t trim_f1 = last_sp + pad < f1 ? last_sp + pad : f1;
+        uint64_t t_from = MAX(from, trim_f0 * VAD_FRAME);
+        uint64_t t_to = MIN(to, trim_f1 * VAD_FRAME);
+        if (t_to > t_from) { from = t_from; to = t_to; }
+    }
     if (to > from) {
         pcm = [NSMutableData dataWithLength:(size_t)(to - from) * sizeof(float)];
         size_t got = pcm_copy_range_locked(from, to, (float *)pcm.mutableBytes);
