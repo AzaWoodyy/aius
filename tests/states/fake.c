@@ -28,6 +28,7 @@ void mac_paste(const uint8_t *p, size_t n) { printf("paste(%.*s) ", (int)n, p); 
 void mac_overlay(uint32_t s) { say((const char *[]){"hide", "LISTEN", "CLEAN", "BLOCKED", "done", "MISSING", "LOAD"}[s]); }
 static uint64_t probed_session;
 void mac_caret_probe(uint64_t s) { probed_session = s; }
+bool mac_caret_secure(uint64_t s) { const char *v = getenv("CARET_SECURE"); return s == probed_session && v && *v == '1'; }
 uint32_t mac_caret_kind(uint64_t s) { const char *k = getenv("CARET_KIND"); return (s == probed_session && k && *k) ? (uint32_t)atoi(k) : 0; }
 static size_t env_copy(uint64_t s, const char *name, uint8_t *o, size_t cap) { if (s != probed_session) return 0; const char *v = getenv(name); if (!v) return 0; size_t n = strlen(v); if (n > cap) n = cap; memcpy(o, v, n); return n; }
 size_t mac_caret_before(uint64_t s, uint8_t *o, size_t cap) { return env_copy(s, "CARET_BEFORE", o, cap); }

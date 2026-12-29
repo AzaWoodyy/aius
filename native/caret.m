@@ -305,6 +305,14 @@ bool caret_last_secure(void) {
     return sec;
 }
 
+bool mac_caret_secure(uint64_t session) {
+    if (IsSecureEventInputEnabled()) return true;
+    os_unfair_lock_lock(&caret_lock);
+    bool sec = (caret_cache.session == session && caret_cache.secure);
+    os_unfair_lock_unlock(&caret_lock);
+    return sec;
+}
+
 uint32_t mac_caret_kind(uint64_t session) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t pid = front.processIdentifier;

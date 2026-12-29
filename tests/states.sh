@@ -74,5 +74,7 @@ export CARET_BEFORE="Bonjour" CARET_AFTER="demain" CARET_KIND="0"
 t 1 1 1 "0:1:0 1000:2:1000" "caret stitch adds spaces, lowercases mid-sentence, drops period before continuing word" "mic LISTEN CLEAN stt(1140 ms) ask paste( brut dit ) stop done"
 export CARET_BEFORE="" CARET_AFTER="" CARET_KIND="2"
 t 1 1 1 "0:1:0 1000:2:1000" "caret stitch drops trailing period in terminal" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit) stop done"
-export CARET_BEFORE="" CARET_AFTER="" CARET_KIND=""
+export CARET_BEFORE="" CARET_AFTER="" CARET_KIND="" CARET_SECURE="1"
+t 1 1 1 "0:1:0 1000:2:1000" "secure field skips cloud cleanup and pastes raw text" "mic LISTEN CLEAN stt(1140 ms) paste(euh brut dit) stop done"
+export CARET_SECURE=""
 exit $bad

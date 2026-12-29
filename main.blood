@@ -36,6 +36,7 @@ extern service Mac {
     fn paste(text: [u8]) = "mac_paste"
     fn overlay(state: u32) = "mac_overlay"
     fn caret_probe(session: u64) = "mac_caret_probe"
+    fn caret_secure(session: u64) -> bool = "mac_caret_secure"
     fn caret_kind(session: u64) -> u32 = "mac_caret_kind"
     fn caret_before(session: u64, mut out: [u8]) -> u64 = "mac_caret_before"
     fn caret_after(session: u64, mut out: [u8]) -> u64 = "mac_caret_after"
@@ -379,6 +380,11 @@ fn App.maybe_clean(mut a: App) needs { Mac } {
     if a.raw.is_empty() {
         Mac.log("nothing heard")
         a.finish_session(HIDDEN)
+        return
+    }
+    if !a.offline && Mac.caret_secure(a.session) {
+        Mac.log("cleanup skipped in secure field")
+        a.deliver(a.raw.clone(), "brut")
         return
     }
     a.state = .Cleaning
