@@ -205,7 +205,7 @@ NSInteger overlay_pick_screen(const NSRect *frames, NSInteger count, bool has_ax
         if (best >= 0) return best;
     }
     for (NSInteger i = 0; i < count; i++) {
-        if (NSPointInRect(mouse, frames[i])) return i;
+        if (NSMouseInRect(mouse, frames[i], NO)) return i;
     }
     return 0;
 }
@@ -285,8 +285,10 @@ void mac_overlay(uint32_t next) {
         scope_restart();
         last = CACurrentMediaTime();
     }
-    NSRect s = active_screen().visibleFrame;
-    [pill setFrameOrigin:NSMakePoint(NSMidX(s) - WIDTH / 2, NSMinY(s) + 24)];
+    if (next != CLEANING || !pill.visible) {
+        NSRect s = active_screen().visibleFrame;
+        [pill setFrameOrigin:NSMakePoint(NSMidX(s) - WIDTH / 2, NSMinY(s) + 24)];
+    }
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0; pill.animator.alphaValue = 1; }];
     if (!notice) overlay_frame(CACurrentMediaTime());
     [pill orderFrontRegardless];

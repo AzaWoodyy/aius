@@ -118,5 +118,7 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
   ck("overlay picks upper display from AX window",overlay_pick_screen(sc,3,true,CGRectMake(200,-1200,1000,800),NSMakePoint(100,100))==2);
   ck("overlay picks display with larger overlap when straddling",overlay_pick_screen(sc,3,true,CGRectMake(1240,100,1000,600),NSMakePoint(100,100))==1);
   ck("overlay falls back to mouse display without AX window",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(1800,200))==1);
+  ck("overlay picks upper display when mouse sits on its top edge maxY",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(500,2340))==2);
+  ck("overlay keeps primary display when mouse sits on its top edge maxY",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(500,900))==0);
   ck("overlay falls back to mouse display when AX window is offscreen",overlay_pick_screen(sc,3,true,CGRectMake(9000,9000,400,400),NSMakePoint(500,1200))==2);}
  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];printf("%d failed\n",bad);return bad;}}
