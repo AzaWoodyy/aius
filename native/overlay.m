@@ -218,19 +218,27 @@ static bool front_window_rect(CGRect *out) {
     pid_t pid = front.processIdentifier;
     CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
     if (!list) return false;
+    // CGWindowListCopyWindowInfo is ordered front-to-back; pick the frontmost non-chrome layer-0 window, falling back to largest.
     CGFloat best_area = 0;
     CGRect best = CGRectZero;
+    bool picked = false;
     for (CFIndex i = 0; i < CFArrayGetCount(list); i++) {
         NSDictionary *w = (__bridge NSDictionary *)CFArrayGetValueAtIndex(list, i);
         if ([w[(__bridge id)kCGWindowOwnerPID] intValue] != pid) continue;
         if ([w[(__bridge id)kCGWindowLayer] intValue] != 0) continue;
         CGRect b = CGRectZero;
         if (CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(__bridge id)kCGWindowBounds], &b)) {
+            if (b.size.width >= 100 && b.size.height >= 80) {
+                *out = b;
+                picked = true;
+                break;
+            }
             CGFloat area = b.size.width * b.size.height;
             if (area > best_area) { best_area = area; best = b; }
         }
     }
     CFRelease(list);
+    if (picked) return true;
     if (best_area <= 0) return false;
     *out = best;
     return true;

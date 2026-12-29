@@ -208,6 +208,7 @@ void shortcut_reset(void) {
 
 void shortcut_try(void) {
     static bool started;
+    static id flags_monitor;
     const NSEventMask m = NSEventMaskFlagsChanged | NSEventMaskKeyDown;
     if (!started) {
         started = true;
@@ -219,12 +220,14 @@ void shortcut_try(void) {
             on_key(e);
             return e;
         }];
-        // FlagsChanged global delivery requires no Accessibility permission.
-        [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^(NSEvent *e) { if (!recording) on_key(e); }];
+        if (!AXIsProcessTrusted()) {
+            flags_monitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^(NSEvent *e) { if (!recording) on_key(e); }];
+        }
     }
-    // KeyDown and mouse events from other apps require Accessibility, so retry until granted.
+    // Re-register the full global monitor once Accessibility is granted so onboarding transitions never leave a stale monitor.
     if (ready || !AXIsProcessTrusted()) return;
     ready = true;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) { if (!recording) on_key(e); }];
+    if (flags_monitor) { [NSEvent removeMonitor:flags_monitor]; flags_monitor = nil; }
+    [NSEvent addGlobalMonitorForEventsMatchingMask:m | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) { if (!recording) on_key(e); }];
     note(@"hotkey ready");
 }

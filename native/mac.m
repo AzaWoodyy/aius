@@ -19,8 +19,7 @@
 #include "transcribe.h"
 
 enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 8, MAX_RATE = 192000 };
-static const size_t SNAPSHOT_MAX_BYTES = 32 * 1024 * 1024;
-static const size_t SNAPSHOT_FLAVOR_MAX_BYTES = 16 * 1024 * 1024;
+static const size_t SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024;
 static const off_t LOG_ROTATE_BYTES = 2 * 1024 * 1024;
 
 static NSString *str(const uint8_t *p, size_t n) {
@@ -603,7 +602,7 @@ static NSMutableDictionary<NSNumber *, NSString *> *texts;
 static uint64_t stt_job;
 static _Atomic bool stt_stop;
 static _Atomic bool app_closing;
-static bool app_terminating;
+static _Atomic bool app_closed;
 static NSMutableSet<NSNumber *> *stt_dropped;
 static bool stt_stopped(void *u) { return stt_stop || app_closing; }
 void mac_stt_drop(uint64_t ident) {
@@ -686,6 +685,9 @@ static int find_quiet_split(const float *pcm, int n) {
     return best_i;
 }
 
+static bool model_ready_flag, model_seen_flag, model_reloading_flag, ui_running;
+static NSDictionary *model_failed_meta;
+
 static NSString *run_stt_inner(const float *pcm, int n, int depth) {
     if (!stt || n <= 0) return nil;
     float *padded = NULL;
@@ -708,6 +710,14 @@ static NSString *run_stt_inner(const float *pcm, int n, int depth) {
         note(@"speech model backend error, reloading on CPU");
         if (open_stt_session(model_file_path, TRANSCRIBE_BACKEND_CPU) == TRANSCRIBE_OK) {
             status = transcribe_run(stt, in, in_n, &p);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                model_ready_flag = false;
+                model_failed_meta = nil;
+                status_refresh();
+                settings_refresh();
+            });
+            post(EV_READY, 0);
         }
     }
     free(padded);
@@ -734,6 +744,7 @@ static NSString *run_stt(const float *pcm, int n) { return run_stt_inner(pcm, n,
 
 // Metal aborts the process when a model is still loaded at exit.
 void mac_close(void) {
+    if (atomic_exchange(&app_closed, true)) return;
     app_closing = true;
     stt_stop = true;
     mic_close();
@@ -743,10 +754,6 @@ void mac_close(void) {
         stt = NULL;
     });
     io_flush();
-    if (app_terminating) {
-        app_terminating = false;
-        [NSApp replyToApplicationShouldTerminate:YES];
-    }
 }
 
 static NSMutableData *to_16k(NSData *raw, double in_rate) {
@@ -773,8 +780,6 @@ static NSMutableData *to_16k(NSData *raw, double in_rate) {
 }
 
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
-static bool model_ready_flag, model_seen_flag, model_reloading_flag, ui_running;
-static NSDictionary *model_failed_meta;
 
 bool model_is_ready(void) { return model_ready_flag; }
 bool model_is_loading(void) { return !model_seen_flag || model_reloading_flag; }
@@ -1076,22 +1081,20 @@ static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *
     NSDictionary<NSString *, NSNumber *> *flags = pasteboard_flags(pb);
     NSMutableArray<NSPasteboardItem *> *out = [NSMutableArray new];
     size_t total = 0;
-    BOOL skipped_any = NO;
     for (NSPasteboardItem *it in items) {
         NSPasteboardItem *copy = [NSPasteboardItem new];
         BOOL any = NO, has_png = [it.types containsObject:NSPasteboardTypePNG];
         for (NSPasteboardType t in it.types) {
             if ([t isEqualToString:@"com.apple.is-remote-clipboard"]) { *valid = NO; return nil; }
-            if (is_promise_uti(t)) { skipped_any = YES; continue; }
+            if (is_promise_uti(t)) continue;
             // Skip redundant uncompressed TIFF when the same item already carries lossless PNG.
             if (has_png && [t isEqualToString:NSPasteboardTypeTIFF]) continue;
             NSNumber *f = flags[t];
-            if (f && (f.unsignedIntValue & kPasteboardFlavorPromised)) { skipped_any = YES; continue; }
+            if (f && (f.unsignedIntValue & kPasteboardFlavorPromised)) continue;
             NSData *d = [it dataForType:t];
-            if (!d) { skipped_any = YES; continue; }
-            if (d.length > SNAPSHOT_FLAVOR_MAX_BYTES || total + d.length > SNAPSHOT_MAX_BYTES) {
+            if (!d) continue;
+            if (total + d.length > SNAPSHOT_MAX_BYTES) {
                 note([NSString stringWithFormat:@"clipboard flavor %@ skipped (%zu bytes over cap)", t, (size_t)d.length]);
-                skipped_any = YES;
                 continue;
             }
             [copy setData:d forType:t];
@@ -1100,8 +1103,8 @@ static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *
         }
         if (any) [out addObject:copy];
     }
-    // Never partially overwrite a clipboard whose items could not be snapshotted completely.
-    if (skipped_any || (items.count > 0 && out.count == 0)) *valid = NO;
+    // If the clipboard had items we could not save at all, do not wipe to empty on restore.
+    if (items.count > 0 && out.count == 0) *valid = NO;
     return out;
 }
 
@@ -1143,7 +1146,7 @@ static void post_cmd_v(CGKeyCode v_code) {
     NSPasteboardItem *keep = [NSPasteboardItem new];
     [keep setString:s forType:NSPasteboardTypeString];
     [keep setString:@"" forType:@"org.nspasteboard.AutoGeneratedType"];
-    [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+    [pb clearContents];
     [pb writeObjects:@[ keep ]];
 }
 - (void)scheduleRestore:(uint64_t)tx delay:(NSTimeInterval)delay {
@@ -1154,7 +1157,7 @@ static void post_cmd_v(CGKeyCode v_code) {
         if (!p || p.txId != tx) return;
         NSPasteboard *gpb = NSPasteboard.generalPasteboard;
         if (gpb.changeCount == p.expectedCount && p.savedValid) {
-            [gpb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            [gpb clearContents];
             if (p.savedItems.count) {
                 NSMutableArray<NSPasteboardItem *> *restored = [NSMutableArray new];
                 for (NSUInteger i = 0; i < p.savedItems.count; i++) {
@@ -1354,9 +1357,8 @@ void status_set_overlay(uint32_t state) {
 }
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
     (void)sender;
-    app_terminating = true;
-    post(EV_QUIT, 0);
-    return NSTerminateLater;
+    mac_close();
+    return NSTerminateNow;
 }
 @end
 /// The icon's ribbon A as a flat shape. The menu bar gives it the colour of its neighbours.
@@ -1404,7 +1406,7 @@ static void install_lifecycle_handlers(bool ui) {
     [ws addObserverForName:NSWorkspaceWillSleepNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
         shortcut_reset();
-        if (mic_active) post(EV_CANCEL, 0);
+        if (mic_active) post(EV_CANCEL, 1);
         else mic_close();
         io_flush();
     }];
@@ -1416,7 +1418,7 @@ static void install_lifecycle_handlers(bool ui) {
     [ws addObserverForName:NSWorkspaceSessionDidResignActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
         (void)n;
         shortcut_reset();
-        if (mic_active) post(EV_CANCEL, 0);
+        if (mic_active) post(EV_CANCEL, 1);
         else mic_close();
     }];
     [ws addObserverForName:NSWorkspaceWillPowerOffNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
