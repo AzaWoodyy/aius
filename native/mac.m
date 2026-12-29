@@ -1,6 +1,7 @@
 // What only macOS can do: microphone, hotkey, speech engine, HTTPS, paste, overlay.
 // Every decision lives in the Blood code, which polls mac_next() for events.
 #import <AVFoundation/AVFoundation.h>
+#import <Accelerate/Accelerate.h>
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <AudioToolbox/AudioToolbox.h>
@@ -10,15 +11,20 @@
 #import <QuartzCore/QuartzCore.h>
 #include <fcntl.h>
 #include <math.h>
+#include <os/lock.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include "native.h"
 #include "transcribe.h"
 
-enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 8, MAX_RATE = 192000 };
+enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 3, MAX_RATE = 192000, PCM_RATE = 16000 };
+enum { RING_CAP = 262144, RING_MASK = RING_CAP - 1 };
+enum { CHUNK_FLOATS = 262144, CHUNK_BYTES = CHUNK_FLOATS * (int)sizeof(float), MAX_CHUNKS = 58 };
+static const uint64_t MAX_PCM16 = (uint64_t)PCM_RATE * MAX_SECONDS;
 static const size_t SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024;
 static const off_t LOG_ROTATE_BYTES = 2 * 1024 * 1024;
 
@@ -216,18 +222,236 @@ void mac_history(const uint8_t *p, size_t n) {
     });
 }
 
-// ---- microphone: transport-aware capture with Bluetooth HFP shield and multi-channel downmix ----
-static float *samples;
-static double rate = 48000;
-static _Atomic uint64_t written;
-static uint64_t session_start;
-static AVAudioEngine *engine;
-static id audio_cfg_obs;
+// ---- microphone: prepared input-only HAL IOProc -> pre-faulted SPSC ring -> streaming 16 kHz vDSP resampler -> chunked mmap store ----
+static float *ring_buf;
+static _Atomic uint64_t ring_w, ring_r;
+static _Atomic bool ring_capturing;
+static _Atomic uint32_t active_channel;
+
+static os_unfair_lock audio_lock = OS_UNFAIR_LOCK_INIT;
+static float *pcm_chunks[MAX_CHUNKS];
+static bool pcm_reusable[MAX_CHUNKS];
+static uint64_t pcm_len;
+
+// Streaming resampler state (protected by audio_lock).
+enum { FIR_TAPS = 277, FIR_HALF = 138, RS_BUF_CAP = FIR_TAPS + 8192 };
+static double in_rate = 48000.0;
+static int rs_ratio = 3; // >0: integer vDSP_desamp, 0: direct 16k, -1: AudioConverterRef
+static float rs_fir[FIR_TAPS];
+static double rs_fir_rate = 0.0;
+static float rs_hist[RS_BUF_CAP];
+static size_t rs_hist_n = 0;
+static AudioConverterRef rs_conv = NULL;
+static double rs_conv_rate = 0.0;
+static float rs_tmp[4096];
+
+static AudioDeviceID hal_dev = kAudioObjectUnknown;
+static AudioDeviceIOProcID hal_proc = NULL;
+static bool hal_running = false;
+static bool hal_listeners = false;
+static AudioStreamBasicDescription hal_fmt;
 static uint64_t mic_use;
 static bool mic_active;
 static bool active_mic_is_bt;
-static int cfg_reopens;
-static _Atomic uint32_t active_channel;
+static AudioObjectPropertyListenerBlock dev_alive_blk, dev_rate_blk;
+static dispatch_source_t mem_pressure_src;
+
+static double bessel_i0(double x) {
+    double sum = 1.0, term = 1.0;
+    for (int k = 1; k < 32; k++) {
+        term *= (x / (2.0 * k)) * (x / (2.0 * k));
+        sum += term;
+        if (term < 1e-16 * sum) break;
+    }
+    return sum;
+}
+
+static void build_kaiser_fir(double rate_hz) {
+    if (fabs(rs_fir_rate - rate_hz) < 0.5) return;
+    double fc = 7500.0 / rate_hz;
+    if (fc >= 0.49) fc = 0.49;
+    double beta = 8.96, i0b = bessel_i0(beta), sum = 0.0;
+    for (int n = 0; n < FIR_TAPS; n++) {
+        int k = n - FIR_HALF;
+        double sinc = k == 0 ? 2.0 * fc : sin(2.0 * M_PI * fc * k) / (M_PI * k);
+        double r = (double)(n - FIR_HALF) / (double)FIR_HALF;
+        double w = bessel_i0(beta * sqrt(fmax(0.0, 1.0 - r * r))) / i0b;
+        rs_fir[n] = (float)(sinc * w);
+        sum += rs_fir[n];
+    }
+    for (int n = 0; n < FIR_TAPS; n++) rs_fir[n] = (float)(rs_fir[n] / sum);
+    rs_fir_rate = rate_hz;
+}
+
+static void resampler_reset_locked(double rate_hz) {
+    in_rate = rate_hz;
+    rs_hist_n = 0;
+    if (fabs(rate_hz - 16000.0) < 1.0) {
+        rs_ratio = 0;
+        return;
+    }
+    int r = (int)llround(rate_hz / 16000.0);
+    if (r >= 2 && r <= 12 && fabs(rate_hz - (double)r * 16000.0) < 1.0) {
+        rs_ratio = r;
+        build_kaiser_fir(rate_hz);
+        memset(rs_hist, 0, FIR_HALF * sizeof(float));
+        rs_hist_n = FIR_HALF;
+        return;
+    }
+    rs_ratio = -1;
+    if (rs_conv && fabs(rs_conv_rate - rate_hz) >= 0.5) {
+        AudioConverterDispose(rs_conv);
+        rs_conv = NULL;
+        rs_conv_rate = 0.0;
+    }
+    if (!rs_conv) {
+        AudioStreamBasicDescription src = {
+            .mSampleRate = rate_hz, .mFormatID = kAudioFormatLinearPCM,
+            .mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            .mBytesPerPacket = 4, .mFramesPerPacket = 1, .mBytesPerFrame = 4,
+            .mChannelsPerFrame = 1, .mBitsPerChannel = 32
+        };
+        AudioStreamBasicDescription dst = src;
+        dst.mSampleRate = 16000.0;
+        if (AudioConverterNew(&src, &dst, &rs_conv) == noErr && rs_conv) {
+            UInt32 prime = kConverterPrimeMethod_None;
+            AudioConverterSetProperty(rs_conv, kAudioConverterPrimeMethod, sizeof(prime), &prime);
+            rs_conv_rate = rate_hz;
+        }
+    } else {
+        AudioConverterReset(rs_conv);
+    }
+}
+
+static void pcm_append_locked(const float *src, size_t n) {
+    while (n > 0 && pcm_len < MAX_PCM16) {
+        size_t ci = (size_t)(pcm_len / CHUNK_FLOATS);
+        size_t off = (size_t)(pcm_len % CHUNK_FLOATS);
+        if (ci >= MAX_CHUNKS) break;
+        if (!pcm_chunks[ci]) {
+            void *p = mmap(NULL, CHUNK_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (p == MAP_FAILED) break;
+            pcm_chunks[ci] = (float *)p;
+            pcm_reusable[ci] = false;
+        } else if (pcm_reusable[ci]) {
+            madvise(pcm_chunks[ci], CHUNK_BYTES, MADV_FREE_REUSE);
+            pcm_reusable[ci] = false;
+        }
+        size_t room = (size_t)MIN((uint64_t)(CHUNK_FLOATS - off), MAX_PCM16 - pcm_len);
+        size_t k = MIN(n, room);
+        memcpy(pcm_chunks[ci] + off, src, k * sizeof(float));
+        pcm_len += k;
+        src += k;
+        n -= k;
+    }
+}
+
+static void pcm_reclaim_locked(void) {
+    pcm_len = 0;
+    for (int i = 0; i < MAX_CHUNKS; i++) {
+        if (pcm_chunks[i] && !pcm_reusable[i]) {
+            madvise(pcm_chunks[i], CHUNK_BYTES, MADV_FREE_REUSABLE);
+            pcm_reusable[i] = true;
+        }
+    }
+}
+
+typedef struct { const float *ptr; UInt32 rem; } ConvFeed;
+static OSStatus conv_input_cb(AudioConverterRef c, UInt32 *ioPackets, AudioBufferList *ioData, AudioStreamPacketDescription **outDesc, void *u) {
+    (void)c; (void)outDesc;
+    ConvFeed *f = (ConvFeed *)u;
+    if (f->rem == 0) { *ioPackets = 0; return noErr; }
+    UInt32 take = MIN(*ioPackets, f->rem);
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mNumberChannels = 1;
+    ioData->mBuffers[0].mData = (void *)f->ptr;
+    ioData->mBuffers[0].mDataByteSize = take * sizeof(float);
+    f->ptr += take;
+    f->rem -= take;
+    *ioPackets = take;
+    return noErr;
+}
+
+static void feed_resampler_locked(const float *in, size_t n) {
+    if (n == 0) return;
+    if (rs_ratio == 0) {
+        pcm_append_locked(in, n);
+        return;
+    }
+    if (rs_ratio > 0) {
+        while (n > 0) {
+            size_t room = RS_BUF_CAP - rs_hist_n;
+            size_t k = MIN(n, room);
+            memcpy(rs_hist + rs_hist_n, in, k * sizeof(float));
+            rs_hist_n += k;
+            in += k;
+            n -= k;
+            if (rs_hist_n >= FIR_TAPS) {
+                size_t n_out = (rs_hist_n - FIR_TAPS) / (size_t)rs_ratio + 1;
+                size_t done = 0;
+                while (done < n_out) {
+                    size_t batch = MIN(n_out - done, (size_t)4096);
+                    vDSP_desamp(rs_hist + done * (size_t)rs_ratio, rs_ratio, rs_fir, rs_tmp, (vDSP_Length)batch, FIR_TAPS);
+                    pcm_append_locked(rs_tmp, batch);
+                    done += batch;
+                }
+                size_t consumed = n_out * (size_t)rs_ratio;
+                rs_hist_n -= consumed;
+                if (rs_hist_n > 0) memmove(rs_hist, rs_hist + consumed, rs_hist_n * sizeof(float));
+            }
+        }
+        return;
+    }
+    if (!rs_conv) return;
+    ConvFeed feed = {in, (UInt32)n};
+    while (feed.rem > 0) {
+        UInt32 out_frames = 4096;
+        AudioBufferList abl = {.mNumberBuffers = 1, .mBuffers = {{.mNumberChannels = 1, .mDataByteSize = sizeof(rs_tmp), .mData = rs_tmp}}};
+        OSStatus st = AudioConverterFillComplexBuffer(rs_conv, conv_input_cb, &feed, &out_frames, &abl, NULL);
+        if (out_frames > 0) pcm_append_locked(rs_tmp, out_frames);
+        if (st != noErr || out_frames == 0) break;
+    }
+}
+
+static void drain_audio_locked(void) {
+    uint64_t w = atomic_load_explicit(&ring_w, memory_order_acquire);
+    uint64_t r = atomic_load_explicit(&ring_r, memory_order_relaxed);
+    if (w <= r) return;
+    if (w - r > RING_CAP) r = w - RING_CAP;
+    float tmp[4096];
+    while (r < w) {
+        size_t avail = (size_t)MIN((uint64_t)4096, w - r);
+        size_t idx = (size_t)(r & RING_MASK);
+        size_t first = MIN(avail, (size_t)(RING_CAP - idx));
+        memcpy(tmp, ring_buf + idx, first * sizeof(float));
+        if (avail > first) memcpy(tmp + first, ring_buf, (avail - first) * sizeof(float));
+        r += avail;
+        atomic_store_explicit(&ring_r, r, memory_order_release);
+        feed_resampler_locked(tmp, avail);
+    }
+}
+
+static void drain_audio(void) {
+    os_unfair_lock_lock(&audio_lock);
+    drain_audio_locked();
+    os_unfair_lock_unlock(&audio_lock);
+}
+
+static size_t pcm_copy_range_locked(uint64_t from, uint64_t to, float *dst) {
+    if (to > pcm_len) to = pcm_len;
+    if (to <= from) return 0;
+    size_t copied = 0;
+    while (from < to) {
+        size_t ci = (size_t)(from / CHUNK_FLOATS);
+        size_t off = (size_t)(from % CHUNK_FLOATS);
+        if (ci >= MAX_CHUNKS || !pcm_chunks[ci]) break;
+        size_t k = (size_t)MIN(to - from, (uint64_t)(CHUNK_FLOATS - off));
+        memcpy(dst + copied, pcm_chunks[ci] + off, k * sizeof(float));
+        copied += k;
+        from += k;
+    }
+    return copied;
+}
 
 static bool lid_closed(void) {
     io_service_t root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
@@ -312,12 +536,12 @@ NSString *audio_preferred_uid(void) {
     return uid.length ? uid : @"";
 }
 
-static void mic_close(void);
+static void mic_destroy(void);
 
 void audio_set_preferred_uid(NSString *uid) {
     if (uid.length) [NSUserDefaults.standardUserDefaults setObject:uid forKey:MIC_PREF];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:MIC_PREF];
-    if (!mic_active) mic_close();
+    if (!mic_active) mic_destroy();
 }
 
 static AudioDeviceID find_input_by_uid(NSString *target) {
@@ -362,61 +586,150 @@ static AudioDeviceID find_builtin_input(void) {
     return found;
 }
 
-static void mic_close(void) {
-    if (audio_cfg_obs) {
-        [NSNotificationCenter.defaultCenter removeObserver:audio_cfg_obs];
-        audio_cfg_obs = nil;
+static void mic_remove_listeners(void) {
+    if (!hal_listeners || hal_dev == kAudioObjectUnknown) return;
+    AudioObjectPropertyAddress alive_addr = {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectPropertyAddress rate_addr = {kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    if (dev_alive_blk) AudioObjectRemovePropertyListenerBlock(hal_dev, &alive_addr, dispatch_get_main_queue(), dev_alive_blk);
+    if (dev_rate_blk) AudioObjectRemovePropertyListenerBlock(hal_dev, &rate_addr, dispatch_get_main_queue(), dev_rate_blk);
+    dev_alive_blk = nil;
+    dev_rate_blk = nil;
+    hal_listeners = false;
+}
+
+static void mic_stop_hw(void) {
+    atomic_store_explicit(&ring_capturing, false, memory_order_release);
+    if (hal_running && hal_dev != kAudioObjectUnknown && hal_proc) {
+        AudioDeviceStop(hal_dev, hal_proc);
     }
-    [engine stop];
-    engine = nil;
+    hal_running = false;
+}
+
+static void mic_destroy(void) {
+    mic_stop_hw();
+    mic_remove_listeners();
+    if (hal_proc && hal_dev != kAudioObjectUnknown) {
+        AudioDeviceDestroyIOProcID(hal_dev, hal_proc);
+    }
+    hal_proc = NULL;
+    hal_dev = kAudioObjectUnknown;
     active_mic_is_bt = false;
 }
 
-static AVAudioSinkNode *make_sink(uint64_t cap) {
-    return [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(const AudioTimeStamp *t, AVAudioFrameCount n, const AudioBufferList *in) {
-        uint64_t w = atomic_load_explicit(&written, memory_order_relaxed);
-        if (w + n <= cap && in->mNumberBuffers > 0) {
-            float *dst = samples + w;
-            bool copied = false;
-            if (in->mNumberBuffers == 1) {
-                UInt32 ch = in->mBuffers[0].mNumberChannels;
-                const float *src = (const float *)in->mBuffers[0].mData;
-                if (!src) return noErr;
-                if (ch <= 1) {
-                    if (in->mBuffers[0].mDataByteSize >= n * sizeof(float)) {
-                        memcpy(dst, src, n * sizeof(float));
-                        copied = true;
-                    }
-                } else if (in->mBuffers[0].mDataByteSize >= n * ch * sizeof(float)) {
+static void mic_close(void) {
+    mic_destroy();
+    os_unfair_lock_lock(&audio_lock);
+    pcm_reclaim_locked();
+    os_unfair_lock_unlock(&audio_lock);
+}
+
+static inline void ring_push_rt(const float *src, UInt32 n) {
+    uint64_t w = atomic_load_explicit(&ring_w, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&ring_r, memory_order_acquire);
+    uint64_t free_space = w >= r && (w - r) < RING_CAP ? RING_CAP - (w - r) : 0;
+    if (n > free_space) n = (UInt32)free_space;
+    if (n == 0) return;
+    size_t idx = (size_t)(w & RING_MASK);
+    size_t first = MIN((size_t)n, (size_t)(RING_CAP - idx));
+    memcpy(ring_buf + idx, src, first * sizeof(float));
+    if (n > first) memcpy(ring_buf, src + first, (n - first) * sizeof(float));
+    atomic_store_explicit(&ring_w, w + n, memory_order_release);
+}
+
+static inline void ring_push_strided_rt(const float *src, UInt32 n, UInt32 ch, UInt32 cur) {
+    uint64_t w = atomic_load_explicit(&ring_w, memory_order_relaxed);
+    uint64_t r = atomic_load_explicit(&ring_r, memory_order_acquire);
+    uint64_t free_space = w >= r && (w - r) < RING_CAP ? RING_CAP - (w - r) : 0;
+    if (n > free_space) n = (UInt32)free_space;
+    if (n == 0) return;
+    for (UInt32 i = 0; i < n; i++) ring_buf[(w + i) & RING_MASK] = src[i * ch + cur];
+    atomic_store_explicit(&ring_w, w + n, memory_order_release);
+}
+
+static bool hal_device_format(AudioDeviceID dev, AudioStreamBasicDescription *out) {
+    UInt32 sz = sizeof(*out);
+    AudioObjectPropertyAddress addr = {kAudioDevicePropertyStreamFormat, kAudioDevicePropertyScopeInput, kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(dev, &addr, 0, NULL, &sz, out) == noErr && out->mSampleRate >= 8000 && out->mSampleRate <= MAX_RATE) return true;
+    Float64 sr = 0;
+    sz = sizeof(sr);
+    AudioObjectPropertyAddress sr_addr = {kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    if (AudioObjectGetPropertyData(dev, &sr_addr, 0, NULL, &sz, &sr) != noErr || sr < 8000 || sr > MAX_RATE) return false;
+    memset(out, 0, sizeof(*out));
+    out->mSampleRate = sr;
+    out->mFormatID = kAudioFormatLinearPCM;
+    out->mFormatFlags = kAudioFormatFlagIsFloat;
+    out->mBitsPerChannel = 32;
+    out->mChannelsPerFrame = 1;
+    out->mBytesPerFrame = 4;
+    return true;
+}
+
+static AudioDeviceID pick_input_device(void) {
+    AudioDeviceID def = default_input_device();
+    AudioDeviceID wanted = find_input_by_uid(audio_preferred_uid());
+    if (wanted == kAudioObjectUnknown && !lid_closed() && is_bt_transport(device_transport(def))) {
+        wanted = find_builtin_input();
+    }
+    if (wanted != kAudioObjectUnknown && device_has_input(wanted)) return wanted;
+    return device_has_input(def) ? def : kAudioObjectUnknown;
+}
+
+static bool mic_prepare(AudioDeviceID dev) {
+    if (dev == kAudioObjectUnknown || !device_has_input(dev)) return false;
+    if (hal_proc && hal_dev == dev) return true;
+    mic_destroy();
+    AudioStreamBasicDescription fmt;
+    if (!hal_device_format(dev, &fmt)) return false;
+    hal_fmt = fmt;
+    atomic_store_explicit(&active_channel, 0, memory_order_relaxed);
+    bool is_float = (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    bool is_s16 = !is_float && (fmt.mFormatFlags & kAudioFormatFlagIsSignedInteger) && fmt.mBitsPerChannel == 16;
+    bool is_s32 = !is_float && (fmt.mFormatFlags & kAudioFormatFlagIsSignedInteger) && fmt.mBitsPerChannel == 32;
+    if (!is_float && !is_s16 && !is_s32) return false;
+
+    OSStatus os = AudioDeviceCreateIOProcIDWithBlock(&hal_proc, dev, NULL, ^(const AudioTimeStamp *nowTS, const AudioBufferList *inData, const AudioTimeStamp *inTime, AudioBufferList *outData, const AudioTimeStamp *outTime) {
+        (void)nowTS; (void)inTime; (void)outData; (void)outTime;
+        if (!atomic_load_explicit(&ring_capturing, memory_order_acquire) || !inData || inData->mNumberBuffers == 0) return;
+        if (is_float) {
+            if (inData->mNumberBuffers == 1) {
+                UInt32 ch = inData->mBuffers[0].mNumberChannels;
+                if (ch == 0 || !inData->mBuffers[0].mData) return;
+                UInt32 n = inData->mBuffers[0].mDataByteSize / (ch * (UInt32)sizeof(float));
+                if (n == 0) return;
+                const float *src = (const float *)inData->mBuffers[0].mData;
+                if (ch == 1) {
+                    ring_push_rt(src, n);
+                } else {
                     UInt32 cur = atomic_load_explicit(&active_channel, memory_order_relaxed);
                     if (cur >= ch) cur = 0;
                     float cur_e = 0, best_e = -1.0f;
                     UInt32 best = cur;
                     for (UInt32 c = 0; c < ch; c++) {
                         float e = 0;
-                        for (AVAudioFrameCount i = 0; i < n; i++) { float v = src[i * ch + c]; e += v * v; }
+                        for (UInt32 i = 0; i < n; i++) { float v = src[i * ch + c]; e += v * v; }
                         if (c == cur) cur_e = e;
                         if (e > best_e) { best_e = e; best = c; }
                     }
-                    // Stick to the current channel unless another carries clearly more speech energy.
                     if (best != cur && best_e > 1e-6f && best_e > cur_e * 2.0f) {
                         cur = best;
                         atomic_store_explicit(&active_channel, cur, memory_order_relaxed);
                     }
-                    for (AVAudioFrameCount i = 0; i < n; i++) dst[i] = src[i * ch + cur];
-                    copied = true;
+                    ring_push_strided_rt(src, n, ch, cur);
                 }
             } else {
-                UInt32 nb = in->mNumberBuffers;
+                UInt32 nb = inData->mNumberBuffers;
                 UInt32 cur = atomic_load_explicit(&active_channel, memory_order_relaxed);
                 if (cur >= nb) cur = 0;
                 float cur_e = -1.0f, best_e = -1.0f;
                 UInt32 best = cur;
                 for (UInt32 b = 0; b < nb; b++) {
-                    const float *src = (const float *)in->mBuffers[b].mData;
-                    if (!src || in->mBuffers[b].mDataByteSize < n * sizeof(float)) continue;
+                    const float *src = (const float *)inData->mBuffers[b].mData;
+                    UInt32 ch = inData->mBuffers[b].mNumberChannels;
+                    if (!src || ch == 0) continue;
+                    UInt32 n = inData->mBuffers[b].mDataByteSize / (ch * (UInt32)sizeof(float));
+                    if (n == 0) continue;
                     float e = 0;
-                    for (AVAudioFrameCount i = 0; i < n; i++) e += src[i] * src[i];
+                    for (UInt32 i = 0; i < n; i++) { float v = src[i * ch]; e += v * v; }
                     if (b == cur) cur_e = e;
                     if (e > best_e) { best_e = e; best = b; }
                 }
@@ -424,78 +737,72 @@ static AVAudioSinkNode *make_sink(uint64_t cap) {
                     cur = best;
                     atomic_store_explicit(&active_channel, cur, memory_order_relaxed);
                 }
-                const float *chosen = (const float *)in->mBuffers[cur].mData;
-                if (chosen && in->mBuffers[cur].mDataByteSize >= n * sizeof(float)) {
-                    memcpy(dst, chosen, n * sizeof(float));
-                    copied = true;
+                const float *chosen = (const float *)inData->mBuffers[cur].mData;
+                UInt32 ch = inData->mBuffers[cur].mNumberChannels;
+                if (chosen && ch > 0) {
+                    UInt32 n = inData->mBuffers[cur].mDataByteSize / (ch * (UInt32)sizeof(float));
+                    if (n > 0) {
+                        if (ch == 1) ring_push_rt(chosen, n);
+                        else ring_push_strided_rt(chosen, n, ch, 0);
+                    }
                 }
             }
-            if (copied) atomic_store_explicit(&written, w + n, memory_order_release);
-        }
-        return noErr;
-    }];
-}
-
-static bool mic_open(bool keep_rate) {
-    if (engine.isRunning) return true;
-    double prev_rate = rate;
-    mic_close();
-    atomic_store_explicit(&active_channel, 0, memory_order_relaxed);
-    engine = [AVAudioEngine new];
-    AudioDeviceID def = default_input_device();
-    AudioDeviceID bound = kAudioObjectUnknown;
-    AudioDeviceID wanted = find_input_by_uid(audio_preferred_uid());
-    if (wanted == kAudioObjectUnknown && !lid_closed() && is_bt_transport(device_transport(def))) {
-        wanted = find_builtin_input();
-    }
-    if (wanted != kAudioObjectUnknown && engine.inputNode.audioUnit) {
-        if (AudioUnitSetProperty(engine.inputNode.audioUnit, kAudioOutputUnitProperty_CurrentDevice,
-                                 kAudioUnitScope_Global, 0, &wanted, sizeof(wanted)) == noErr) {
-            bound = wanted;
-        }
-    }
-    AVAudioFormat *hw = [engine.inputNode inputFormatForBus:0];
-    if (hw.sampleRate < 8000 || hw.sampleRate > MAX_RATE || hw.channelCount == 0) { mic_close(); return false; }
-    if (keep_rate && fabs(hw.sampleRate - prev_rate) > 1.0) { mic_close(); return false; }
-    rate = hw.sampleRate;
-    AVAudioSinkNode *sink = make_sink((uint64_t)(rate * MAX_SECONDS));
-    @try { // a headset that changes profile makes these raise instead of returning an error
-        [engine attachNode:sink];
-        [engine connect:engine.inputNode to:sink format:hw];
-        NSError *e = nil;
-        if (![engine startAndReturnError:&e]) { mic_close(); return false; }
-    } @catch (NSException *x) { mic_close(); return false; }
-
-    AudioDeviceID actual = def;
-    UInt32 sz = sizeof(actual);
-    if (engine.inputNode.audioUnit) {
-        AudioUnitGetProperty(engine.inputNode.audioUnit, kAudioOutputUnitProperty_CurrentDevice,
-                             kAudioUnitScope_Global, 0, &actual, &sz);
-    }
-    active_mic_is_bt = is_bt_transport(device_transport(actual));
-    if (bound != kAudioObjectUnknown && actual != bound) note(@"audio engine reverted built-in device binding");
-
-    AVAudioEngine *watched = engine;
-    audio_cfg_obs = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioEngineConfigurationChangeNotification
-                                                                    object:watched
-                                                                     queue:NSOperationQueue.mainQueue
-                                                                usingBlock:^(NSNotification *n) {
-        // Defer stop/teardown out of the notification turn to avoid AVAudioIOUnit::IOUnitPropertyListener crashes.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (watched != engine) return;
-            note(@"audio configuration changed");
-            if (!mic_active) {
-                mic_close();
-                return;
+        } else {
+            // Signed 16-bit or 32-bit integer PCM fallback (rare BT/USB headsets).
+            UInt32 ch = inData->mBuffers[0].mNumberChannels;
+            if (ch == 0 || !inData->mBuffers[0].mData) return;
+            UInt32 bps = is_s16 ? 2 : 4;
+            UInt32 n = inData->mBuffers[0].mDataByteSize / (ch * bps);
+            uint64_t w = atomic_load_explicit(&ring_w, memory_order_relaxed);
+            uint64_t r = atomic_load_explicit(&ring_r, memory_order_acquire);
+            uint64_t free_space = w >= r && (w - r) < RING_CAP ? RING_CAP - (w - r) : 0;
+            if (n > free_space) n = (UInt32)free_space;
+            if (n == 0) return;
+            if (is_s16) {
+                const int16_t *s = (const int16_t *)inData->mBuffers[0].mData;
+                for (UInt32 i = 0; i < n; i++) ring_buf[(w + i) & RING_MASK] = (float)s[i * ch] / 32768.0f;
+            } else {
+                const int32_t *s = (const int32_t *)inData->mBuffers[0].mData;
+                for (UInt32 i = 0; i < n; i++) ring_buf[(w + i) & RING_MASK] = (float)s[i * ch] / 2147483648.0f;
             }
-            // Recover once seamlessly if the new route keeps the same sample rate; otherwise finish with captured speech.
-            if (cfg_reopens++ > 0 || !mic_open(true)) {
-                mic_close();
-                note(@"audio route changed mid-dictation, finishing captured audio");
+            atomic_store_explicit(&ring_w, w + n, memory_order_release);
+        }
+    });
+    if (os != noErr || !hal_proc) { hal_proc = NULL; return false; }
+
+    hal_dev = dev;
+    active_mic_is_bt = is_bt_transport(device_transport(dev));
+    AudioDeviceID watched = dev;
+    AudioObjectPropertyAddress alive_addr = {kAudioDevicePropertyDeviceIsAlive, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectPropertyAddress rate_addr = {kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    dev_alive_blk = ^(UInt32 n, const AudioObjectPropertyAddress *a) {
+        (void)n; (void)a;
+        if (watched != hal_dev) return;
+        if (!device_has_input(watched)) {
+            bool was_active = mic_active;
+            mic_destroy();
+            if (was_active) {
+                note(@"audio device disconnected mid-dictation, finishing captured audio");
                 post(EV_FINISH, 0);
             }
-        });
-    }];
+        }
+    };
+    dev_rate_blk = ^(UInt32 n, const AudioObjectPropertyAddress *a) {
+        (void)n; (void)a;
+        if (watched != hal_dev) return;
+        AudioStreamBasicDescription nf;
+        if (!hal_device_format(watched, &nf) || fabs(nf.mSampleRate - hal_fmt.mSampleRate) > 1.0) {
+            bool was_active = mic_active;
+            mic_destroy();
+            if (was_active) {
+                note(@"audio sample rate changed mid-dictation, finishing captured audio");
+                post(EV_FINISH, 0);
+            }
+        }
+    };
+    AudioObjectAddPropertyListenerBlock(dev, &alive_addr, dispatch_get_main_queue(), dev_alive_blk);
+    AudioObjectAddPropertyListenerBlock(dev, &rate_addr, dispatch_get_main_queue(), dev_rate_blk);
+    hal_listeners = true;
     return true;
 }
 
@@ -505,66 +812,108 @@ bool mac_audio_start(void) {
         mic_auth_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
         if (!mic_auth_ok) return false;
     }
-    cfg_reopens = 0;
-    // Rewinding is only safe while the audio thread is stopped, so a warm microphone keeps appending.
-    if (engine.isRunning && atomic_load(&written) > (uint64_t)(rate * MAX_SECONDS / 2)) mic_close();
-    if (!engine.isRunning) {
-        atomic_store(&written, 0);
-        if (!mic_open(false)) return false;
+    AudioDeviceID wanted = pick_input_device();
+    if (wanted == kAudioObjectUnknown) return false;
+    if (!hal_proc || hal_dev != wanted) {
+        if (!mic_prepare(wanted)) return false;
+    }
+    atomic_store_explicit(&ring_capturing, false, memory_order_release);
+    os_unfair_lock_lock(&audio_lock);
+    uint64_t w = atomic_load_explicit(&ring_w, memory_order_acquire);
+    atomic_store_explicit(&ring_r, w, memory_order_release);
+    pcm_len = 0;
+    resampler_reset_locked(hal_fmt.mSampleRate);
+    os_unfair_lock_unlock(&audio_lock);
+    atomic_store_explicit(&ring_capturing, true, memory_order_release);
+    if (!hal_running) {
+        if (AudioDeviceStart(hal_dev, hal_proc) != noErr) {
+            atomic_store_explicit(&ring_capturing, false, memory_order_release);
+            mic_destroy();
+            return false;
+        }
+        hal_running = true;
     }
     mic_active = true;
-    session_start = atomic_load(&written);
     return true;
 }
 void mac_audio_stop(void) {
     mic_active = false;
+    atomic_store_explicit(&ring_capturing, false, memory_order_release);
     uint64_t mine = ++mic_use;
     if (active_mic_is_bt) {
         mic_close();
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, IDLE_MIC_SECONDS * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (mine == mic_use && !mic_active) mic_close();
+        if (mine == mic_use && !mic_active) {
+            // Stop hardware (orange mic dot turns off) while keeping IOProc prepared for fast next start; reclaim audio RAM.
+            mic_stop_hw();
+            os_unfair_lock_lock(&audio_lock);
+            pcm_reclaim_locked();
+            os_unfair_lock_unlock(&audio_lock);
+        }
     });
 }
 void mac_audio_hold(void) { mic_use++; }
-uint64_t mac_audio_ms(void) { return (uint64_t)((atomic_load(&written) - session_start) * 1000 / rate); }
+uint64_t mac_audio_ms(void) {
+    drain_audio();
+    os_unfair_lock_lock(&audio_lock);
+    uint64_t ms = pcm_len * 1000 / PCM_RATE;
+    os_unfair_lock_unlock(&audio_lock);
+    return ms;
+}
 
 // The buffer has one second left.
-bool mac_audio_full(void) { return atomic_load(&written) + (uint64_t)rate > (uint64_t)(rate * MAX_SECONDS); }
+bool mac_audio_full(void) {
+    drain_audio();
+    os_unfair_lock_lock(&audio_lock);
+    bool full = pcm_len + PCM_RATE > MAX_PCM16;
+    os_unfair_lock_unlock(&audio_lock);
+    return full;
+}
 
-// One DC-removed AC-RMS level per 20 ms from `from_ms` on.
+// One DC-removed AC-RMS level per 20 ms (320 samples @ 16 kHz) from `from_ms` on.
 size_t mac_levels(uint64_t from_ms, float *out, size_t cap) {
-    uint64_t end = atomic_load_explicit(&written, memory_order_acquire), step = (uint64_t)(rate / 50), at = session_start + (uint64_t)(from_ms * rate / 1000);
-    if (step == 0 || at >= end) return 0;
+    drain_audio();
+    os_unfair_lock_lock(&audio_lock);
+    const uint64_t step = PCM_RATE / 50; // 320 samples
+    uint64_t at = from_ms * PCM_RATE / 1000;
     size_t n = 0;
-    for (; n < cap && at + step <= end; at += step) {
+    float frame[320];
+    for (; n < cap && at + step <= pcm_len; at += step) {
+        if (pcm_copy_range_locked(at, at + step, frame) < step) break;
         float mean = 0;
-        for (uint64_t i = at; i < at + step; i++) mean += samples[i];
-        mean /= (float)step;
-        float sum = 0;
-        for (uint64_t i = at; i < at + step; i++) {
-            float d = samples[i] - mean;
-            sum += d * d;
-        }
-        out[n++] = sqrtf(sum / (float)step);
+        vDSP_meanv(frame, 1, &mean, step);
+        float neg = -mean;
+        vDSP_vsadd(frame, 1, &neg, frame, 1, step);
+        float rms = 0;
+        vDSP_rmsqv(frame, 1, &rms, step);
+        out[n++] = rms;
     }
+    os_unfair_lock_unlock(&audio_lock);
     return n;
 }
 
-// The last 30 ms, DC-removed dBFS.
+// The last 30 ms (480 samples @ 16 kHz), DC-removed dBFS.
 float audio_loudness(void) {
-    uint64_t end = atomic_load_explicit(&written, memory_order_acquire), n = (uint64_t)(rate * 0.03);
-    if (n == 0 || end < session_start + n) return -120;
-    float mean = 0;
-    for (uint64_t i = end - n; i < end; i++) mean += samples[i];
-    mean /= (float)n;
-    float sum = 0;
-    for (uint64_t i = end - n; i < end; i++) {
-        float d = samples[i] - mean;
-        sum += d * d;
+    drain_audio();
+    os_unfair_lock_lock(&audio_lock);
+    const uint64_t n = 480;
+    if (pcm_len < n) {
+        os_unfair_lock_unlock(&audio_lock);
+        return -120;
     }
-    return 20 * log10f(sqrtf(sum / (float)n) + 1e-6f);
+    float buf[480];
+    size_t got = pcm_copy_range_locked(pcm_len - n, pcm_len, buf);
+    os_unfair_lock_unlock(&audio_lock);
+    if (got < n) return -120;
+    float mean = 0;
+    vDSP_meanv(buf, 1, &mean, n);
+    float neg = -mean;
+    vDSP_vsadd(buf, 1, &neg, buf, 1, n);
+    float rms = 0;
+    vDSP_rmsqv(buf, 1, &rms, n);
+    return 20 * log10f(rms + 1e-6f);
 }
 
 // Feeds a recording instead of the microphone, at the speed it was spoken, then releases the key.
@@ -575,17 +924,19 @@ bool mac_audio_file(const uint8_t *p, size_t n) {
     if (file_rate < 8000 || file_rate > MAX_RATE || f.length <= 0 || (uint64_t)f.length > (uint64_t)(file_rate * MAX_SECONDS)) return false;
     AVAudioPCMBuffer *b = [[AVAudioPCMBuffer alloc] initWithPCMFormat:f.processingFormat frameCapacity:(AVAudioFrameCount)f.length];
     if (![f readIntoBuffer:b error:nil]) return false;
-    rate = file_rate;
-    session_start = 0;
-    atomic_store(&written, 0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        uint64_t total = b.frameLength, step = (uint64_t)(rate / 100);
+    os_unfair_lock_lock(&audio_lock);
+    atomic_store_explicit(&ring_w, 0, memory_order_release);
+    atomic_store_explicit(&ring_r, 0, memory_order_release);
+    pcm_len = 0;
+    resampler_reset_locked(file_rate);
+    os_unfair_lock_unlock(&audio_lock);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint64_t total = b.frameLength, step = (uint64_t)(file_rate / 100);
         CFTimeInterval t0 = CACurrentMediaTime();
         for (uint64_t at = 0; at < total; at += step) {
             uint64_t k = MIN(step, total - at);
-            memcpy(samples + at, b.floatChannelData[0] + at, k * sizeof(float));
-            atomic_store_explicit(&written, at + k, memory_order_release);
-            CFTimeInterval wait = t0 + (at + k) / rate - CACurrentMediaTime();
+            ring_push_rt(b.floatChannelData[0] + at, (UInt32)k);
+            CFTimeInterval wait = t0 + (at + k) / file_rate - CACurrentMediaTime();
             if (wait > 0) usleep((useconds_t)(wait * 1e6));
         }
         post(EV_RELEASE, 0);
@@ -756,29 +1107,6 @@ void mac_close(void) {
     io_flush();
 }
 
-static NSMutableData *to_16k(NSData *raw, double in_rate) {
-    size_t count = raw.length / sizeof(float);
-    if (count == 0) return nil;
-    if (fabs(in_rate - 16000.0) < 1.0) return [raw mutableCopy];
-    AVAudioFormat *in = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:in_rate channels:1 interleaved:NO];
-    AVAudioFormat *out = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:16000 channels:1 interleaved:NO];
-    AVAudioPCMBuffer *src = [[AVAudioPCMBuffer alloc] initWithPCMFormat:in frameCapacity:(AVAudioFrameCount)count];
-    memcpy(src.floatChannelData[0], raw.bytes, count * sizeof(float));
-    src.frameLength = (AVAudioFrameCount)count;
-    AVAudioPCMBuffer *dst = [[AVAudioPCMBuffer alloc] initWithPCMFormat:out frameCapacity:(AVAudioFrameCount)((uint64_t)count * 16000 / in_rate + 512)];
-    AVAudioConverter *c = [[AVAudioConverter alloc] initFromFormat:in toFormat:out];
-    __block BOOL given = NO;
-    NSError *err = nil;
-    [c convertToBuffer:dst error:&err withInputFromBlock:^AVAudioBuffer *(AVAudioPacketCount k, AVAudioConverterInputStatus *s) {
-        *s = given ? AVAudioConverterInputStatus_EndOfStream : AVAudioConverterInputStatus_HaveData;
-        if (given) return nil;
-        given = YES;
-        return src;
-    }];
-    if (err || dst.frameLength == 0) return nil;
-    return [NSMutableData dataWithBytes:dst.floatChannelData[0] length:dst.frameLength * sizeof(float)];
-}
-
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
 
 bool model_is_ready(void) { return model_ready_flag; }
@@ -841,12 +1169,17 @@ void mac_stt_load(const uint8_t *p, size_t n) {
     load_model_async(path, model_file_meta(), true);
 }
 void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
-    double local_rate = rate;
-    uint64_t end = atomic_load_explicit(&written, memory_order_acquire);
-    uint64_t from = session_start + (uint64_t)(from_ms * local_rate / 1000);
-    uint64_t to = MIN(session_start + (uint64_t)(to_ms * local_rate / 1000), end);
-    // Copy raw PCM synchronously so a subsequent cold mic rewind cannot race, then resample off the main thread.
-    NSData *raw = to > from ? [NSData dataWithBytes:samples + from length:(size_t)(to - from) * sizeof(float)] : nil;
+    drain_audio();
+    NSMutableData *pcm = nil;
+    os_unfair_lock_lock(&audio_lock);
+    uint64_t from = from_ms * PCM_RATE / 1000;
+    uint64_t to = MIN(to_ms * PCM_RATE / 1000, pcm_len);
+    if (to > from) {
+        pcm = [NSMutableData dataWithLength:(size_t)(to - from) * sizeof(float)];
+        size_t got = pcm_copy_range_locked(from, to, (float *)pcm.mutableBytes);
+        pcm.length = got * sizeof(float);
+    }
+    os_unfair_lock_unlock(&audio_lock);
     dispatch_async(stt_queue, ^{
         if (app_closing) return;
         bool dropped;
@@ -857,8 +1190,7 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
             stt_job = ident;
             stt_stop = false;
         }
-        NSMutableData *pcm = raw ? to_16k(raw, local_rate) : nil;
-        NSString *t = pcm && !app_closing ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
+        NSString *t = pcm.length && !app_closing ? run_stt((const float *)pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
         if (app_closing) return;
         @synchronized(texts) { texts[@(ident)] = t ?: @""; }
         post(EV_STT, ident);
@@ -1399,7 +1731,22 @@ static void install_lifecycle_handlers(bool ui) {
     sigint_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGINT, 0, dispatch_get_main_queue());
     dispatch_source_set_event_handler(sigint_src, ^{ post(EV_QUIT, 0); });
     dispatch_resume(sigint_src);
+    mem_pressure_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL, dispatch_get_main_queue());
+    dispatch_source_set_event_handler(mem_pressure_src, ^{
+        if (!mic_active) {
+            mic_stop_hw();
+            os_unfair_lock_lock(&audio_lock);
+            pcm_reclaim_locked();
+            os_unfair_lock_unlock(&audio_lock);
+        }
+    });
+    dispatch_resume(mem_pressure_src);
     if (!ui) return;
+    AudioObjectPropertyAddress def_addr = {kAudioHardwarePropertyDefaultInputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &def_addr, dispatch_get_main_queue(), ^(UInt32 n, const AudioObjectPropertyAddress *a) {
+        (void)n; (void)a;
+        if (!mic_active) mic_destroy();
+    });
     CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), NULL, on_input_source_changed,
                                     kTISNotifySelectedKeyboardInputSourceChanged, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
     NSNotificationCenter *ws = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -1438,7 +1785,9 @@ void mac_init(bool ui) {
     health = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
     bases = [NSMutableDictionary new];
-    samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
+    ring_buf = mmap(NULL, (size_t)RING_CAP * sizeof(float), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (ring_buf != MAP_FAILED) memset(ring_buf, 0, (size_t)RING_CAP * sizeof(float)); // pre-fault so RT callback never faults
+    else ring_buf = calloc(RING_CAP, sizeof(float));
     stt_queue = dispatch_queue_create("aius.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     c.URLCache = nil;
