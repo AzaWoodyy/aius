@@ -7,7 +7,7 @@ pub const FRAME_MS: u64 = 20
 const MIN_FRAMES: u64 = 600
 const PAUSE_FRAMES: u64 = 30
 /// A silence this long may be the end of the dictation.
-const QUIET_FRAMES: u64 = 10
+const QUIET_FRAMES: u64 = 5
 /// Below this level even the loudest frame is only room noise.
 pub const SILENCE: f32 = 0.003
 
@@ -65,7 +65,7 @@ test "a breath shorter than the pause does not cut" {
 
 test "a short silence after speech is a pause, silence alone is not" {
     let v: Vec<f32> = Vec.filled(50, 0.1)
-    for _ in 0..9 { v.push(0.001) }
+    for _ in 0..4 { v.push(0.001) }
     assert !paused(v)
     v.push(0.001)
     assert paused(v)
@@ -75,10 +75,10 @@ test "a short silence after speech is a pause, silence alone is not" {
 
 test "a soft sound counts as speech and starts the silence over" {
     let v: Vec<f32> = Vec.filled(50, 0.1)
-    for _ in 0..10 { v.push(0.001) }
-    assert !spoke(v, 60) && !spoke(v, 50)
+    for _ in 0..5 { v.push(0.001) }
+    assert !spoke(v, 55) && !spoke(v, 50)
     v.push(0.005)
-    assert spoke(v, 60) && !paused(v)
-    for _ in 0..10 { v.push(0.001) }
+    assert spoke(v, 55) && !paused(v)
+    for _ in 0..5 { v.push(0.001) }
     assert paused(v)
 }
