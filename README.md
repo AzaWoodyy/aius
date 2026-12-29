@@ -50,9 +50,34 @@ Aius has **zero telemetry** and never sends audio off your Mac.
 - **Local history & logs:** dictations are stored in plaintext in `~/Library/Application Support/Aius/history.jsonl` (`0600` inside a `0700` folder) until you clear or delete them in **Historique**. Timing logs go to `~/Library/Logs/Aius/aius.log` (`0600`) and never contain dictated text.
 - **API keys:** keys are stored in the macOS login Keychain under service `dictation-relay` via `/usr/bin/security`. This avoids password prompts after local rebuilds; the trade-off is that another process running under your user account can also query `/usr/bin/security` for that item without prompting.
 
-## Requirements & build
+## Install
 
-Needs an **Apple Silicon Mac** running **macOS 15 or later**, Xcode Command Line Tools, `cmake`, and [Blood](https://github.com/anomalyco/blood) **0.0.26**.
+Needs an **Apple Silicon Mac** running **macOS 15 or later**.
+
+```sh
+curl -fL https://github.com/AzaWoodyy/aius/releases/latest/download/Aius.zip -o /tmp/Aius.zip
+ditto -xk /tmp/Aius.zip /Applications
+open /Applications/Aius.app
+```
+
+Then download the speech model (`Q8_0`, ~528 MB) from [handy-computer/cohere-transcribe-2.0-nano-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) and save it as:
+
+```sh
+~/Library/Application Support/Aius/model.gguf
+```
+
+The Welcome window walks you through the model folder and permissions (**Microphone** and **Accessibility**). The app is signed ad hoc and not notarized by Apple: with the `curl` command above it opens directly; if downloaded in a browser, allow it in System Settings → Privacy & Security.
+
+To update a downloaded copy, quit Aius, re-run the three install commands above, then reset Accessibility if macOS stops pasting:
+
+```sh
+tccutil reset Accessibility local.aius
+tccutil reset PostEvent local.aius
+```
+
+## Build it yourself
+
+Needs Xcode Command Line Tools, `cmake`, and [Blood](https://github.com/anomalyco/blood) **0.0.26**.
 
 1. **Install Blood 0.0.26:**
 
