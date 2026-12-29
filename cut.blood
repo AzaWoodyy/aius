@@ -6,6 +6,8 @@ pub const FRAME_MS: u64 = 20
 /// 12 s. Cutting a dictation costs accuracy around the cut, and only a long one gains time from it.
 const MIN_FRAMES: u64 = 600
 const PAUSE_FRAMES: u64 = 30
+/// A silence this long may be the end of the dictation.
+const QUIET_FRAMES: u64 = 10
 /// Below this level even the loudest frame is only room noise.
 pub const SILENCE: f32 = 0.003
 
@@ -15,14 +17,30 @@ pub fn peak(levels: [f32]) -> f32 {
     top
 }
 
+fn quiet(levels: [f32], limit: f32) -> bool {
+    for l in levels { if l > limit { return false } }
+    true
+}
+
+/// Below this level a frame counts as a pause.
+fn limit(levels: [f32]) -> f32 { std.num.max(SILENCE, peak(levels) * 0.1) }
+
+/// The user spoke, then went quiet for a moment.
+pub fn paused(levels: [f32]) -> bool {
+    let n = levels.len()
+    n > QUIET_FRAMES && peak(levels) > SILENCE && quiet(levels[n - QUIET_FRAMES..n], limit(levels))
+}
+
+/// Something was said from frame `from` on. Stricter than a pause, because a word missed here is lost.
+pub fn spoke(levels: [f32], from: u64) -> bool {
+    from < levels.len() && !quiet(levels[from..levels.len()], std.num.max(SILENCE, peak(levels) * 0.03))
+}
+
 /// Where to cut the piece that `levels` covers: the middle of the pause it ends with, in frames.
 pub fn at(levels: [f32]) -> Option<u64> {
     let n = levels.len()
     if n < MIN_FRAMES { return .None }
-    let limit = std.num.max(SILENCE, peak(levels) * 0.1)
-    for l in levels[n - PAUSE_FRAMES..n] {
-        if l > limit { return .None }
-    }
+    if !quiet(levels[n - PAUSE_FRAMES..n], limit(levels)) { return .None }
     .Some(n - PAUSE_FRAMES / 2)
 }
 
@@ -43,4 +61,22 @@ test "a breath shorter than the pause does not cut" {
     let v: Vec<f32> = Vec.filled(700, 0.1)
     for _ in 0..29 { v.push(0.001) }
     assert at(v).is_none()
+}
+
+test "a short silence after speech is a pause, silence alone is not" {
+    let v: Vec<f32> = Vec.filled(50, 0.1)
+    for _ in 0..9 { v.push(0.001) }
+    assert !paused(v)
+    v.push(0.001)
+    assert paused(v)
+    let silent: Vec<f32> = Vec.filled(50, 0.001)
+    assert !paused(silent)
+}
+
+test "a word too soft to end a pause still counts as speech" {
+    let v: Vec<f32> = Vec.filled(50, 0.1)
+    for _ in 0..10 { v.push(0.001) }
+    assert !spoke(v, 60) && !spoke(v, 50)
+    v.push(0.005)
+    assert paused(v) && spoke(v, 60)
 }

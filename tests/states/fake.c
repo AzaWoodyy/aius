@@ -12,14 +12,17 @@ bool mac_hold(void) { return *getenv("HOLD") == '1'; } uint32_t mac_taps(void) {
 void mac_log(const uint8_t *p, size_t n) {} size_t mac_words(uint8_t *o, size_t c) { return 0; } void mac_close(void) {} void mac_history(const uint8_t *p, size_t n) {}
 bool mac_audio_start(void) { say("mic"); start = now; return true; } void mac_audio_stop(void) { say("stop"); } void mac_audio_hold(void) {} bool mac_audio_file(const uint8_t *p, size_t n) { return false; } bool mac_audio_full(void) { return false; }
 uint64_t mac_audio_ms(void) { return now - start; }
-size_t mac_levels(uint64_t from, float *o, size_t cap) { size_t n = (now - start - from) / 20; for (size_t i = 0; i < n && i < cap; i++) o[i] = 0.1f; return n < cap ? n : cap; }
+// QUIET lists silences, "from-to ...", in ms since the dictation started.
+static bool quiet(uint64_t ms) { const char *q = getenv("QUIET"); unsigned long long a, b; int used; while (q && sscanf(q, " %llu-%llu%n", &a, &b, &used) == 2) { if (ms >= a && ms < b) return true; q += used; } return false; }
+size_t mac_levels(uint64_t from, float *o, size_t cap) { size_t n = (now - start - from) / 20; for (size_t i = 0; i < n && i < cap; i++) o[i] = quiet(from + i * 20) ? 0.001f : 0.1f; return n < cap ? n : cap; }
 void mac_stt_load(const uint8_t *p, size_t n) {}
 void mac_stt(uint64_t id, uint64_t a, uint64_t b) { printf("stt(%llu ms) ", b - a); has_stt = true; stt_id = id; stt_at = now + 100; }
+void mac_stt_drop(uint64_t id) { say("drop"); if (has_stt && stt_id == id) has_stt = false; } void mac_stt_wake(void) {}
 void mac_key(const uint8_t *p, size_t n, const uint8_t *u, size_t un) {} bool mac_has_key(const uint8_t *p, size_t n) { return true; }
 void mac_warm(const uint8_t *u, size_t un, const uint8_t *k, size_t kn) {}
 void mac_post(uint64_t id, const uint8_t *u, size_t un, const uint8_t *k, size_t kn, const uint8_t *b, size_t bn) { say("ask"); has_http = true; http_id = id; http_at = now + 200; }
 int32_t mac_status(uint64_t id) { return 200; }
-size_t mac_take(uint64_t id, uint8_t *o, size_t cap) { const char *t = id % 1000 >= 900 ? "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"propre\"}}]}" : "brut dit"; memcpy(o, t, strlen(t)); return strlen(t); }
+size_t mac_take(uint64_t id, uint8_t *o, size_t cap) { const char *t = id % 1000000 >= 900000 ? "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"propre\"}}]}" : "brut dit"; memcpy(o, t, strlen(t)); return strlen(t); }
 void mac_paste(const uint8_t *p, size_t n) { printf("paste(%.*s) ", (int)n, p); }
 void mac_overlay(uint32_t s) { say((const char *[]){"hide", "LISTEN", "CLEAN", "BLOCKED", "done"}[s]); }
 uint32_t mac_next(uint32_t ms, uint64_t *id, bool ui) {

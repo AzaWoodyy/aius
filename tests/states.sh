@@ -13,7 +13,7 @@ blood build -o states
 bad=0
 # hold, taps, cleanup, "time:event:value ...", name, what must happen
 t() {
-    got=$(HOLD=$1 TAPS=$2 CLEAN=$3 SCRIPT="$4 9000:0:0" ./states | sed 's/ *$//')
+    got=$(HOLD=$1 TAPS=$2 CLEAN=$3 SCRIPT="$4 20000:0:0" ./states | sed 's/ *$//')
     if [ "$got" = "$6" ]; then echo "ok   $5"; else printf 'FAIL %s\n  want %s\n  got  %s\n' "$5" "$6" "$got"; bad=1; fi
 }
 P="stt(1000 ms) ask paste(propre) stop done"
@@ -32,4 +32,11 @@ t 1 1 1 "0:1:0 100:2:100 500:3:0" "escape hands-free" "mic LISTEN stop hide"
 t 1 2 1 "0:1:0 100:2:100 200:3:0 300:1:0 1300:2:1000" "escape between taps" "mic LISTEN stop hide mic LISTEN CLEAN $P"
 t 1 2 1 "0:1:0 100:2:100 600:1:0 1600:2:1000" "slow second press is a new dictation" "mic LISTEN stop hide mic LISTEN CLEAN $P"
 t 1 1 0 "0:1:0 1000:2:1000" "cleanup off" "mic LISTEN CLEAN stt(1000 ms) paste(brut dit) stop done"
+export QUIET="600-1000"
+t 1 1 1 "0:1:0 1000:2:1000" "silence before the release: transcribed early" "mic LISTEN stt(800 ms) CLEAN ask paste(propre) stop done"
+t 1 1 1 "0:1:0 860:2:860" "release while the early one runs: waits for it" "mic LISTEN stt(800 ms) CLEAN ask paste(propre) stop done"
+t 1 1 1 "0:1:0 1500:2:1500" "speech after the silence: all of it again" "mic LISTEN stt(800 ms) drop CLEAN stt(1500 ms) ask paste(propre) stop done"
+t 1 1 1 "0:1:0 100:2:100 900:3:0" "escape drops the early one" "mic LISTEN stt(800 ms) drop stop hide"
+export QUIET="12500-13200 14000-14500"
+t 1 1 1 "0:1:0 14500:2:14500" "a long phrase cut at its pause is not transcribed twice" "mic LISTEN stt(12700 ms) stt(1400 ms) CLEAN ask paste(propre) stop done"
 exit $bad

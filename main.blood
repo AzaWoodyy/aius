@@ -23,6 +23,8 @@ extern service Mac {
     fn levels(from_ms: u64, mut out: [f32]) -> u64 = "mac_levels"
     fn stt_load(path: [u8]) = "mac_stt_load"
     fn stt(ident: u64, from_ms: u64, to_ms: u64) = "mac_stt"
+    fn stt_drop(ident: u64) = "mac_stt_drop"
+    fn stt_wake() = "mac_stt_wake"
     fn key(name: [u8], url: [u8]) = "mac_key"
     fn has_key(name: [u8]) -> bool = "mac_has_key"
     fn warm(url: [u8], key: [u8]) = "mac_warm"
@@ -47,15 +49,18 @@ const CLEANING: u32 = 2
 const BLOCKED: u32 = 3
 const PASTED: u32 = 4
 
-/// Identifiers: `session * SLOTS + slot`. Speech pieces use the low slots, providers the high ones.
-const SLOTS: u64 = 1000
-const PROVIDER_SLOT: u64 = 900
+/// Identifiers: `session * SLOTS + slot`. Speech jobs use the low slots, providers the high ones.
+const SLOTS: u64 = 1_000_000
+const PROVIDER_SLOT: u64 = 900_000
 
 @derive(Copy, Eq)
 enum State { Idle, Listening, Transcribing, Cleaning }
 
 @derive(std.Json)
 struct Entry { at: u64, raw: str, clean: str, by: str, audio_ms: u64, stt_ms: u64, clean_ms: u64 }
+
+/// A stretch of speech, given to the speech model as `job`.
+struct Piece { job: u64 = 0, done: bool = false, text: str = "" }
 
 struct App {
     /// Reads a recording and prints, instead of the microphone and the front app.
@@ -71,8 +76,11 @@ struct App {
     audio_ms: u64 = 0
     /// Where the piece being spoken starts.
     piece_ms: u64 = 0
-    pieces: Vec<str> = []
-    waiting: u64 = 0
+    pieces: Vec<Piece> = []
+    jobs: u64 = 0
+    /// The piece as it stood at the last short silence, in case the user was done. It stops at `draft_ms`, 0 for no draft.
+    draft: Piece = Piece {}
+    draft_ms: u64 = 0
     raw: str = ""
     names: Vec<names.Name> = []
     raw_at: u64 = 0
@@ -114,6 +122,7 @@ fn levels_from(ms: u64) -> Vec<f32> needs { Mac } {
 /// `pill` is what the overlay shows on the way out: `HIDDEN`, or `PASTED` once the text is in.
 fn App.idle(mut a: App, pill: u32) needs { Mac } {
     a.state = .Idle
+    a.drop_draft()
     if !a.offline {
         Mac.audio_stop()
         Mac.overlay(pill)
@@ -128,7 +137,7 @@ fn App.start(mut a: App) needs { Mac } {
     a.providers = usable(a.offline)
     a.piece_ms = 0
     a.pieces = []
-    a.waiting = 0
+    a.jobs = 0
     a.race = race.Race {}
     a.names = own_names()
     if !a.offline {
@@ -141,19 +150,37 @@ fn App.start(mut a: App) needs { Mac } {
         // With two taps only, the first one may be another app's shortcut: the pill waits for the second.
         let m = mode()
         if m.hold || m.taps != 2 { Mac.overlay(LISTENING) }
+        Mac.stt_wake()
         Mac.log("listening, microphone ready in ${Mac.now() - a.pressed} ms")
     }
     a.state = .Listening
     for p in a.providers { Mac.warm(p.url, p.name) }
 }
 
-/// Sends the audio from the last cut up to `to_ms` to the speech model.
+/// Ends the piece being spoken at `to_ms`. The draft, when there is one, already holds its words.
 fn App.piece(mut a: App, to_ms: u64) needs { Mac } {
-    let slot = a.pieces.len()
-    a.pieces.push("")
-    a.waiting += 1
-    Mac.stt(a.session * SLOTS + slot, a.piece_ms, to_ms)
+    if a.draft_ms == 0 { a.transcribe(to_ms) }
+    a.pieces.push(a.draft.clone())
+    a.draft_ms = 0
     a.piece_ms = to_ms
+}
+
+fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
+    a.draft = Piece { job: a.jobs }
+    a.draft_ms = to_ms
+    a.jobs += 1
+    Mac.stt(a.session * SLOTS + a.draft.job, a.piece_ms, to_ms)
+}
+
+fn App.drop_draft(mut a: App) needs { Mac } {
+    if a.draft_ms == 0 { return }
+    Mac.stt_drop(a.session * SLOTS + a.draft.job)
+    a.draft_ms = 0
+}
+
+/// A draft only stands while nothing was said after it.
+fn App.check_draft(mut a: App, levels: [f32]) needs { Mac } {
+    if a.draft_ms > 0 && cut.spoke(levels, (a.draft_ms - a.piece_ms) / cut.FRAME_MS) { a.drop_draft() }
 }
 
 fn App.finish(mut a: App) needs { Mac } {
@@ -162,14 +189,19 @@ fn App.finish(mut a: App) needs { Mac } {
     a.state = .Transcribing
     if !a.offline { Mac.overlay(CLEANING) }
     // A silent tail would make the speech model invent words.
-    if cut.peak(levels_from(a.piece_ms)) > cut.SILENCE { a.piece(a.audio_ms) }
+    let levels = levels_from(a.piece_ms)
+    a.check_draft(levels)
+    if cut.peak(levels) > cut.SILENCE { a.piece(a.audio_ms) }
     a.maybe_clean()
 }
 
 fn App.maybe_clean(mut a: App) needs { Mac } {
-    if a.state != .Transcribing || a.waiting > 0 { return }
+    if a.state != .Transcribing { return }
     let said: Vec<str> = []
-    for p in a.pieces { if !p.is_empty() { said.push(p.clone()) } }
+    for p in a.pieces {
+        if !p.done { return }
+        if !p.text.is_empty() { said.push(p.text.clone()) }
+    }
     a.raw = names.fix(std.text.join(said, " "), a.names)
     a.raw_at = Mac.now()
     if a.raw.is_empty() {
@@ -237,6 +269,8 @@ fn App.listen(mut a: App) needs { Mac } {
         return
     }
     let levels = levels_from(a.piece_ms)
+    a.check_draft(levels)
+    if a.draft_ms == 0 && cut.paused(levels) { a.transcribe(a.piece_ms + levels.len() * cut.FRAME_MS) }
     if cut.at(levels) is .Some(frame) {
         let to = a.piece_ms + frame * cut.FRAME_MS
         // The model invents words on silence, so a silent stretch is dropped.
@@ -272,8 +306,9 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
     } else if kind == STT {
         let text = take_text(ident)
         if ident / SLOTS != a.session { return }
-        a.pieces[ident % SLOTS] = text
-        a.waiting -= 1
+        let heard = Piece { job: ident % SLOTS, done: true, text }
+        if a.draft_ms > 0 && a.draft.job == heard.job { a.draft = heard.clone() }
+        for i in 0..a.pieces.len() { if a.pieces[i].job == heard.job { a.pieces[i] = heard.clone() } }
         a.maybe_clean()
     } else if kind == HTTP {
         a.answered(ident)
