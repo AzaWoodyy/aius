@@ -100,6 +100,7 @@ static NSString *when(NSDictionary *one) {
     // General
     Caps *caps;
     Knob *change, *hold, *login;
+    NSUInteger heard_keys; // moves on at each recording and each key, so an old hint stays quiet
     NSTextField *shortcut_help, *taps_help, *login_help;
     NSArray<Knob *> *taps, *waves;
     Card *missing;
@@ -391,23 +392,28 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     change.title = change.accessibilityLabel = @"Annuler";
     shortcut_help.stringValue = @"Échap pour garder l’ancien";
     __weak Settings *me = self;
-    static NSUInteger turn;
-    NSUInteger mine = ++turn;
+    NSUInteger mine = ++heard_keys;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (mine == turn) [me silent];
+        [me silent:mine];
     });
     shortcut_record(^(NSArray *keys) { me.shown = keys; }, ^{ me.shown = nil; }, ^(NSString *why) { [me refused:why]; });
 }
 - (void)setShown:(NSArray<NSString *> *)keys {
-    if (keys) { caps.keys = keys; return; }
+    heard_keys++;
+    if (keys) {
+        caps.keys = keys;
+        shortcut_help.stringValue = @"Échap pour garder l’ancien";
+        return;
+    }
     shortcut_help.stringValue = @"";
     [self refresh];
 }
 /// Another app can keep a key for itself, often fn, and then nothing arrives here.
-- (void)silent {
-    if (current == PAGE_GENERAL && caps.recording && !caps.keys.count) shortcut_help.stringValue = @"Rien ? Une autre app la garde";
+- (void)silent:(NSUInteger)since {
+    if (since == heard_keys && current == PAGE_GENERAL && caps.recording) shortcut_help.stringValue = @"Rien ? Une autre app la garde";
 }
 - (void)refused:(NSString *)why {
+    heard_keys++;
     caps.keys = @[];
     shortcut_help.stringValue = why;
     [self announce:why];
