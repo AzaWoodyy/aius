@@ -115,6 +115,9 @@ struct App {
     names_loaded: bool = false
     raw_at: u64 = 0
     race: race.Race = race.Race {}
+    asked_at: Vec<u64> = []
+    health: Map<str, race.Health> = Map.new<str, race.Health>()
+    hedge_ms: u64 = race.HEDGE_MS
     /// Reusable FFI scratch buffers so listening/transcribing avoid per-tick heap allocations.
     text_buf: Vec<u8> = Vec.filled(262_144, 0)
     level_buf: Vec<f32> = Vec.filled(1024, 0.0)
@@ -244,6 +247,31 @@ fn App.queue_release(mut a: App, held: u64) needs { Mac } {
     }
 }
 
+fn App.health_of(a: App, name: str) -> race.Health {
+    a.health.lookup(name) ?? race.Health {}
+}
+
+fn App.order_providers(a: App, avail: Vec<clean.Provider>, now: u64) -> Vec<clean.Provider> {
+    let healthy: Vec<clean.Provider> = []
+    let open: Vec<clean.Provider> = []
+    for p in avail {
+        if race.is_open(a.health_of(p.name), now) { open.push(p.clone()) }
+        else { healthy.push(p.clone()) }
+    }
+    // Swap two healthy providers only when both have EWMA samples and the backup is clearly faster (>80 ms).
+    if healthy.len() == 2 {
+        let e0 = a.health_of(healthy[0].name).ewma_ms
+        let e1 = a.health_of(healthy[1].name).ewma_ms
+        if e0 > 0 && e1 > 0 && e1 + 80 < e0 {
+            let first = healthy[1].clone()
+            let second = healthy[0].clone()
+            healthy = [first, second]
+        }
+    }
+    for p in open { healthy.push(p.clone()) }
+    healthy
+}
+
 fn App.start(mut a: App) needs { Mac } {
     a.session += 1
     a.pressed = Mac.now()
@@ -252,13 +280,15 @@ fn App.start(mut a: App) needs { Mac } {
     a.heard_ms = 0
     a.heard_at = a.pressed
     a.queued = .None
-    a.providers = usable(a.offline)
+    a.providers = a.order_providers(usable(a.offline), a.pressed)
+    a.hedge_ms = if a.providers.len() > 0 { race.hedge_ms(a.health_of(a.providers[0].name)) } else { race.HEDGE_MS }
     a.piece_ms = 0
     a.levels_ms = 0
     a.cut_state.reset()
     a.pieces = []
     a.jobs = 0
     a.race = race.Race {}
+    a.asked_at = []
     a.refresh_names()
     if !a.offline {
         Mac.active(true)
@@ -359,13 +389,14 @@ fn App.maybe_clean(mut a: App) needs { Mac } {
 
 /// Moves the cleanup on: ask the next provider, wait, or fall back to the raw text.
 fn App.advance(mut a: App) needs { Mac } {
-    match race.step(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len()) {
+    match race.step_with(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len(), a.hedge_ms) {
         .Wait => {}
         .GiveUp => a.deliver(a.raw.clone(), "brut")
         .Ask => {
             let p = a.providers[a.race.asked].clone()
             let chosen = names.select(a.raw, a.names, MAX_PROMPT_NAMES)
             Mac.send(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p.url, p.name, clean.request(p.model, names.prompt(chosen), a.raw))
+            a.asked_at.push(Mac.now())
             a.race.asked += 1
         }
     }
@@ -375,11 +406,20 @@ fn App.answered(mut a: App, ident: u64) needs { Mac } {
     let status = Mac.status(ident)
     let body = a.take_text(ident)
     if ident / SLOTS != a.session || a.state != .Cleaning { return }
-    let name = a.providers[ident % SLOTS - PROVIDER_SLOT].name.clone()
+    let slot = ident % SLOTS - PROVIDER_SLOT
+    let name = a.providers[slot].name.clone()
+    let now = Mac.now()
+    let prev = a.health_of(name)
     match clean.check(status, body, a.raw) {
-        .Ok(text) => a.deliver(text, name)
+        .Ok(text) => {
+            let start_at = if slot < a.asked_at.len() { a.asked_at[slot] } else { a.raw_at }
+            let dur = if now > start_at { now - start_at } else { 50 }
+            a.health.insert(name.clone(), race.record_ok(prev, dur))
+            a.deliver(text, name)
+        }
         .Reject(why) => {
             Mac.log("$name refused ($why), status $status")
+            a.health.insert(name, race.record_fail(prev, now, race.is_transport_reject(why)))
             a.race.failed += 1
             a.advance()
         }
@@ -505,7 +545,7 @@ fn App.wait_ms(a: App) -> u32 needs { Mac } {
     match a.state {
         .Idle | .Transcribing => 0
         .Listening | .Closing => 20
-        .Cleaning => race.next_ms(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len())
+        .Cleaning => race.next_ms_with(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len(), a.hedge_ms)
     }
 }
 

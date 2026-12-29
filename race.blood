@@ -1,36 +1,71 @@
-/// Decides when to ask the backup provider and when to give up, from elapsed time alone.
+/// Decides when to ask the backup provider and when to give up, with adaptive EWMA hedging and a transport circuit breaker.
 namespace aius.race
 
-/// A healthy provider answers in 0.2 to 0.3 s, so silence past this point gets a second request.
-const HEDGE_MS: u64 = 400
+/// Default hedge delay before provider latency is measured.
+pub const HEDGE_MS: u64 = 400
+const HEDGE_MIN_MS: u64 = 220
+const HEDGE_MAX_MS: u64 = 600
+const BREAKER_FAILS: u64 = 2
+const BREAKER_COOLDOWN_MS: u64 = 30_000
 
 @derive(Copy)
 pub struct Race { pub asked: u64 = 0, pub failed: u64 = 0 }
 
+@derive(Copy)
+pub struct Health { pub ewma_ms: u64 = 0, pub consec_fail: u64 = 0, pub open_until: u64 = 0 }
+
 @derive(Copy, Eq)
 pub enum Step { Wait, Ask, GiveUp }
 
+pub fn is_transport_reject(why: str) -> bool {
+    why == "http_status" || why == "bad_json" || why == "no_choices"
+}
+
+pub fn record_ok(h: Health, ms: u64) -> Health {
+    let clamped = std.num.max(50, ms)
+    let ewma = if h.ewma_ms == 0 { clamped } else { (h.ewma_ms * 3 + clamped) / 4 }
+    Health { ewma_ms: ewma, consec_fail: 0, open_until: 0 }
+}
+
+pub fn record_fail(h: Health, now: u64, transport: bool) -> Health {
+    if !transport { return h }
+    let fails = h.consec_fail + 1
+    let until = if fails >= BREAKER_FAILS { now + BREAKER_COOLDOWN_MS } else { h.open_until }
+    Health { ewma_ms: h.ewma_ms, consec_fail: fails, open_until: until }
+}
+
+pub fn is_open(h: Health, now: u64) -> bool { h.open_until > 0 && now < h.open_until }
+
+pub fn hedge_ms(h: Health) -> u64 {
+    if h.ewma_ms == 0 { return HEDGE_MS }
+    std.num.min(HEDGE_MAX_MS, std.num.max(HEDGE_MIN_MS, h.ewma_ms * 3 / 2))
+}
+
 /// `elapsed` counts from the first request, `size` is the dictation's length in bytes.
-pub fn step(r: Race, elapsed: u64, size: u64, providers: u64) -> Step {
+pub fn step_with(r: Race, elapsed: u64, size: u64, providers: u64, hedge: u64) -> Step {
     if elapsed > 2500 + size * 2 { return .GiveUp }
-    if r.asked < providers && (r.asked == r.failed || elapsed > HEDGE_MS * r.asked) { return .Ask }
+    if r.asked < providers && (r.asked == r.failed || elapsed > hedge * r.asked) { return .Ask }
     if r.failed == providers { return .GiveUp }
     .Wait
 }
 
+pub fn step(r: Race, elapsed: u64, size: u64, providers: u64) -> Step { step_with(r, elapsed, size, providers, HEDGE_MS) }
+
 /// Milliseconds until the next hedge or give-up deadline, so `.Cleaning` sleeps without 50 Hz polling.
-pub fn next_ms(r: Race, elapsed: u64, size: u64, providers: u64) -> u32 {
+pub fn next_ms_with(r: Race, elapsed: u64, size: u64, providers: u64, hedge: u64) -> u32 {
     let giveup = 2500 + size * 2
     if elapsed > giveup || r.failed == providers || providers == 0 { return 1 }
     let deadline = giveup + 1
     if r.asked < providers {
         if r.asked == r.failed { return 1 }
-        let hedge = HEDGE_MS * r.asked + 1
-        if hedge < deadline { deadline = hedge }
+        let h = hedge * r.asked + 1
+        if h < deadline { deadline = h }
     }
     let rem = if deadline > elapsed { deadline - elapsed } else { 1 }
     if rem > 60_000 { 60_000 } else { rem.to_u32() }
 }
+
+pub fn next_ms(r: Race, elapsed: u64, size: u64, providers: u64) -> u32 { next_ms_with(r, elapsed, size, providers, HEDGE_MS) }
 
 test "asks one provider, then the backup once the first is slow or has failed" {
     assert step(Race {}, 0, 100, 2) == .Ask
@@ -46,4 +81,27 @@ test "gives up when all failed or time is out" {
     assert step(Race { asked: 2, failed: 2 }, 900, 100, 2) == .GiveUp
     assert step(Race { asked: 2 }, 2701, 100, 2) == .GiveUp
     assert step(Race {}, 0, 100, 0) == .GiveUp
+}
+
+test "adaptive hedge clamps EWMA and circuit breaker trips only on transport failures" {
+    let h = Health {}
+    assert hedge_ms(h) == 400
+    h = record_ok(h, 200)
+    assert h.ewma_ms == 200 && hedge_ms(h) == 300
+    h = record_ok(h, 100)
+    assert hedge_ms(h) == 262
+    assert hedge_ms(Health { ewma_ms: 80 }) == 220
+    assert hedge_ms(Health { ewma_ms: 500 }) == 600
+
+    // Quality rejects do not open the transport breaker.
+    let q = record_fail(record_fail(h, 1000, false), 2000, false)
+    assert !is_open(q, 2500) && q.consec_fail == 0
+
+    // Two consecutive transport failures open the breaker for 30 s, then half-open.
+    let t1 = record_fail(h, 1000, true)
+    assert !is_open(t1, 1500)
+    let t2 = record_fail(t1, 2000, true)
+    assert is_open(t2, 31_999) && !is_open(t2, 32_000)
+    let rec = record_ok(t2, 220)
+    assert !is_open(rec, 32_100) && rec.consec_fail == 0
 }
