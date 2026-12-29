@@ -504,21 +504,124 @@ void mac_stt_drop(uint64_t ident) {
     }
 }
 
-static NSString *run_stt(const float *pcm, int n) {
+static NSString *deloop_tail(NSString *s) {
+    if (!s.length) return s;
+    NSArray<NSString *> *parts = [s componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSMutableArray<NSString *> *words = [NSMutableArray arrayWithCapacity:parts.count];
+    for (NSString *w in parts) if (w.length) [words addObject:w];
+    NSUInteger n = words.count;
+    if (n < 6) return s;
+    for (NSUInteger k = 1; k <= 12 && k * 3 <= n; k++) {
+        NSUInteger reps = 1;
+        while ((reps + 1) * k <= n) {
+            BOOL same = YES;
+            for (NSUInteger j = 0; j < k; j++) {
+                NSString *a = words[n - k + j];
+                NSString *b = words[n - (reps + 1) * k + j];
+                if (![a isEqualToString:b]) { same = NO; break; }
+            }
+            if (!same) break;
+            reps++;
+        }
+        if (reps >= 3) {
+            NSUInteger keep = n - (reps - 1) * k;
+            return [[words subarrayWithRange:NSMakeRange(0, keep)] componentsJoinedByString:@" "];
+        }
+    }
+    return s;
+}
+
+static bool stt_on_cpu;
+static NSString *model_file_path;
+
+static int open_stt_session(NSString *path, transcribe_backend_request backend) {
+    if (stt) { transcribe_session_free(stt); stt = NULL; }
+    struct transcribe_model_load_params lp;
+    transcribe_model_load_params_init(&lp);
+    lp.backend = backend;
+    int st = transcribe_open(path.fileSystemRepresentation, &lp, NULL, &stt);
+    if (st != TRANSCRIBE_OK || !stt) {
+        stt = NULL;
+        return st == TRANSCRIBE_OK ? TRANSCRIBE_ERR_BACKEND : st;
+    }
+    transcribe_set_abort_callback(stt, stt_stopped, NULL);
     struct transcribe_run_params p;
     transcribe_run_params_init(&p);
     p.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+    p.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
+    float *silence = calloc(32000, sizeof(float));
+    st = silence ? transcribe_run(stt, silence, 32000, &p) : TRANSCRIBE_ERR_OOM;
+    free(silence);
+    if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_ABORTED) {
+        note([NSString stringWithFormat:@"speech model warmup failed (%s)", transcribe_status_string(st)]);
+        transcribe_session_free(stt);
+        stt = NULL;
+        return st;
+    }
+    const char *be = transcribe_model_backend(transcribe_get_model(stt));
+    stt_on_cpu = backend == TRANSCRIBE_BACKEND_CPU || (be && strcmp(be, "cpu") == 0);
+    return TRANSCRIBE_OK;
+}
+
+static int find_quiet_split(const float *pcm, int n) {
+    int lo = n / 3, hi = (n * 2) / 3;
+    if (hi - lo < 320) return n / 2;
+    float best_e = INFINITY;
+    int best_i = n / 2;
+    for (int i = lo; i <= hi; i += 160) {
+        float e = 0;
+        int end = MIN(i + 320, n);
+        for (int j = i; j < end; j++) e += pcm[j] * pcm[j];
+        if (e < best_e) { best_e = e; best_i = i + 160; }
+    }
+    return best_i;
+}
+
+static NSString *run_stt_inner(const float *pcm, int n, int depth) {
     if (!stt || n <= 0) return nil;
-    int status = transcribe_run(stt, pcm, n, &p);
+    float *padded = NULL;
+    const float *in = pcm;
+    int in_n = n;
+    // Pad clips under 1.0 s with trailing silence to prevent short-clip hallucinations while preserving real short words.
+    if (n < 16000) {
+        padded = calloc(16000, sizeof(float));
+        if (!padded) return nil;
+        memcpy(padded, pcm, (size_t)n * sizeof(float));
+        in = padded;
+        in_n = 16000;
+    }
+    struct transcribe_run_params p;
+    transcribe_run_params_init(&p);
+    p.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+    p.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
+    int status = transcribe_run(stt, in, in_n, &p);
+    if (status == TRANSCRIBE_ERR_BACKEND && !stt_on_cpu && model_file_path.length) {
+        note(@"speech model backend error, reloading on CPU");
+        if (open_stt_session(model_file_path, TRANSCRIBE_BACKEND_CPU) == TRANSCRIBE_OK) {
+            status = transcribe_run(stt, in, in_n, &p);
+        }
+    }
+    free(padded);
     if (status == TRANSCRIBE_ERR_ABORTED) return nil;
+    if (status == TRANSCRIBE_ERR_INPUT_TOO_LONG && depth == 0 && n > 32000) {
+        int mid = find_quiet_split(pcm, n);
+        NSString *a = run_stt_inner(pcm, mid, 1);
+        NSString *b = run_stt_inner(pcm + mid, n - mid, 1);
+        if (a.length && b.length) return [NSString stringWithFormat:@"%@ %@", a, b];
+        return a.length ? a : b;
+    }
     if (status != TRANSCRIBE_OK) {
         note([NSString stringWithFormat:@"speech model: %s", transcribe_status_string(status)]);
         // These two stop early but keep what was understood.
         if (status != TRANSCRIBE_ERR_OUTPUT_TRUNCATED && status != TRANSCRIBE_ERR_OUTPUT_REPETITION) return nil;
     }
     const char *t = transcribe_full_text(stt);
-    return t ? [@(t) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+    NSString *out = t ? [@(t) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+    if (status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || status == TRANSCRIBE_ERR_OUTPUT_REPETITION) out = deloop_tail(out);
+    return out;
 }
+
+static NSString *run_stt(const float *pcm, int n) { return run_stt_inner(pcm, n, 0); }
 
 // Metal aborts the process when a model is still loaded at exit.
 void mac_close(void) {
@@ -551,7 +654,6 @@ static NSMutableData *to_16k(NSData *raw, double in_rate) {
 
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
 static bool model_ready_flag, model_seen_flag, model_reloading_flag, ui_running;
-static NSString *model_file_path;
 static NSDictionary *model_failed_meta;
 
 bool model_is_ready(void) { return model_ready_flag; }
@@ -569,13 +671,18 @@ uint64_t model_file_bytes(void) {
 
 static void load_model_async(NSString *path, NSDictionary *meta, bool initial) {
     dispatch_async(stt_queue, ^{
-        transcribe_log_set(quiet, NULL);
-        transcribe_init_backends_default();
-        if (!stt && transcribe_open(path.fileSystemRepresentation, NULL, NULL, &stt) == TRANSCRIBE_OK) {
-            transcribe_set_abort_callback(stt, stt_stopped, NULL);
-            float *silence = calloc(32000, sizeof(float));
-            run_stt(silence, 32000);
-            free(silence);
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            // Disable ggml-metal's 5 ms residency heartbeat loop (~164 Hz idle wakeups); preserves mmap weights.
+            setenv("GGML_METAL_NO_RESIDENCY", "1", 0);
+            transcribe_log_set(quiet, NULL);
+            transcribe_init_backends_default();
+        });
+        if (!stt) {
+            int st = open_stt_session(path, TRANSCRIBE_BACKEND_AUTO);
+            if (st == TRANSCRIBE_ERR_BACKEND) {
+                open_stt_session(path, TRANSCRIBE_BACKEND_CPU);
+            }
         }
         bool loaded = stt != NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -620,11 +727,12 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
         @synchronized(stt_dropped) {
             dropped = [stt_dropped containsObject:@(ident)];
             [stt_dropped removeObject:@(ident)];
+            if (dropped) return;
             stt_job = ident;
             stt_stop = false;
         }
-        NSMutableData *pcm = raw && !dropped ? to_16k(raw, local_rate) : nil;
-        NSString *t = pcm && !dropped ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
+        NSMutableData *pcm = raw ? to_16k(raw, local_rate) : nil;
+        NSString *t = pcm ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
         @synchronized(texts) { texts[@(ident)] = t ?: @""; }
         post(EV_STT, ident);
     });
@@ -1135,7 +1243,7 @@ void mac_init(bool ui) {
     keys = [NSMutableDictionary new];
     bases = [NSMutableDictionary new];
     samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
-    stt_queue = dispatch_queue_create("aius.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    stt_queue = dispatch_queue_create("aius.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     c.timeoutIntervalForRequest = 15;
     web = [NSURLSession sessionWithConfiguration:c];
