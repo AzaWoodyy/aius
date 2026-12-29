@@ -165,10 +165,17 @@ static dispatch_queue_t stt_queue;
 static struct transcribe_session *stt;
 static NSMutableDictionary<NSNumber *, NSString *> *texts;
 
-// Jobs are never 0. Dropping one stops it, or keeps it from starting.
-static _Atomic uint64_t stt_job, stt_dropped;
-static bool stt_stop(void *u) { return stt_job && stt_job == stt_dropped; }
-void mac_stt_drop(uint64_t ident) { stt_dropped = ident; }
+// Dropping a job stops it, or keeps it from starting.
+static uint64_t stt_job;
+static _Atomic bool stt_stop;
+static NSMutableSet<NSNumber *> *stt_dropped;
+static bool stt_stopped(void *u) { return stt_stop; }
+void mac_stt_drop(uint64_t ident) {
+    @synchronized(stt_dropped) {
+        if (stt_job == ident) stt_stop = true;
+        else [stt_dropped addObject:@(ident)];
+    }
+}
 
 static NSString *run_stt(const float *pcm, int n) {
     struct transcribe_run_params p;
@@ -212,23 +219,17 @@ static NSMutableData *to_16k(uint64_t from, uint64_t to) {
 
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
 
-static void stt_warm(void) {
-    float *silence = calloc(16000, sizeof(float));
-    run_stt(silence, 16000);
-    free(silence);
-}
-// After minutes without work the first run is slow, so one on silence takes that cost while the user starts to speak.
-void mac_stt_wake(void) { dispatch_async(stt_queue, ^{ stt_warm(); }); }
-
-// Loads the model and runs it once: the first run compiles the GPU programs, about 0.6 s.
+// Loads the model and runs it once on silence: the first run compiles the GPU programs, about 0.6 s.
 void mac_stt_load(const uint8_t *p, size_t n) {
     NSString *path = str(p, n);
     dispatch_async(stt_queue, ^{
         transcribe_log_set(quiet, NULL);
         transcribe_init_backends_default();
         if (transcribe_open(path.fileSystemRepresentation, NULL, NULL, &stt) == TRANSCRIBE_OK) {
-            transcribe_set_abort_callback(stt, stt_stop, NULL);
-            stt_warm();
+            transcribe_set_abort_callback(stt, stt_stopped, NULL);
+            float *silence = calloc(32000, sizeof(float));
+            run_stt(silence, 32000);
+            free(silence);
         }
         post(EV_READY, stt != NULL);
     });
@@ -237,9 +238,14 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     uint64_t from = session_start + (uint64_t)(from_ms * rate / 1000), to = MIN(session_start + (uint64_t)(to_ms * rate / 1000), atomic_load(&written));
     NSMutableData *pcm = to > from ? to_16k(from, to) : nil;
     dispatch_async(stt_queue, ^{
-        stt_job = ident;
-        NSString *t = pcm && !stt_stop(NULL) ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
-        stt_job = 0;
+        bool dropped;
+        @synchronized(stt_dropped) {
+            dropped = [stt_dropped containsObject:@(ident)];
+            [stt_dropped removeObject:@(ident)];
+            stt_job = ident;
+            stt_stop = false;
+        }
+        NSString *t = pcm && !dropped ? run_stt(pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
         @synchronized(texts) { texts[@(ident)] = t ?: @""; }
         post(EV_STT, ident);
     });
@@ -418,6 +424,7 @@ static NSStatusItem *item;
 void mac_init(bool ui) {
     queue = [NSMutableArray new];
     texts = [NSMutableDictionary new];
+    stt_dropped = [NSMutableSet new];
     statuses = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
     bases = [NSMutableDictionary new];

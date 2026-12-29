@@ -22,25 +22,25 @@ fn quiet(levels: [f32], limit: f32) -> bool {
     true
 }
 
-/// Below this level a frame counts as a pause.
-fn limit(levels: [f32]) -> f32 { std.num.max(SILENCE, peak(levels) * 0.1) }
+/// Above this level a frame may hold a soft word. Lower than the limit of a cut, because a word missed here is lost.
+fn faint(levels: [f32]) -> f32 { std.num.max(SILENCE, peak(levels) * 0.03) }
 
 /// The user spoke, then went quiet for a moment.
 pub fn paused(levels: [f32]) -> bool {
     let n = levels.len()
-    n > QUIET_FRAMES && peak(levels) > SILENCE && quiet(levels[n - QUIET_FRAMES..n], limit(levels))
+    n > QUIET_FRAMES && peak(levels) > SILENCE && quiet(levels[n - QUIET_FRAMES..n], faint(levels))
 }
 
-/// Something was said from frame `from` on. Stricter than a pause, because a word missed here is lost.
+/// Something was said from frame `from` on. Shares its limit with `paused`: a sound that ends a draft also holds the next one back.
 pub fn spoke(levels: [f32], from: u64) -> bool {
-    from < levels.len() && !quiet(levels[from..levels.len()], std.num.max(SILENCE, peak(levels) * 0.03))
+    from < levels.len() && !quiet(levels[from..levels.len()], faint(levels))
 }
 
 /// Where to cut the piece that `levels` covers: the middle of the pause it ends with, in frames.
 pub fn at(levels: [f32]) -> Option<u64> {
     let n = levels.len()
     if n < MIN_FRAMES { return .None }
-    if !quiet(levels[n - PAUSE_FRAMES..n], limit(levels)) { return .None }
+    if !quiet(levels[n - PAUSE_FRAMES..n], std.num.max(SILENCE, peak(levels) * 0.1)) { return .None }
     .Some(n - PAUSE_FRAMES / 2)
 }
 
@@ -73,10 +73,12 @@ test "a short silence after speech is a pause, silence alone is not" {
     assert !paused(silent)
 }
 
-test "a word too soft to end a pause still counts as speech" {
+test "a soft sound counts as speech and starts the silence over" {
     let v: Vec<f32> = Vec.filled(50, 0.1)
     for _ in 0..10 { v.push(0.001) }
     assert !spoke(v, 60) && !spoke(v, 50)
     v.push(0.005)
-    assert paused(v) && spoke(v, 60)
+    assert spoke(v, 60) && !paused(v)
+    for _ in 0..10 { v.push(0.001) }
+    assert paused(v)
 }

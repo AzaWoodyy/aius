@@ -24,7 +24,6 @@ extern service Mac {
     fn stt_load(path: [u8]) = "mac_stt_load"
     fn stt(ident: u64, from_ms: u64, to_ms: u64) = "mac_stt"
     fn stt_drop(ident: u64) = "mac_stt_drop"
-    fn stt_wake() = "mac_stt_wake"
     fn key(name: [u8], url: [u8]) = "mac_key"
     fn has_key(name: [u8]) -> bool = "mac_has_key"
     fn warm(url: [u8], key: [u8]) = "mac_warm"
@@ -150,7 +149,6 @@ fn App.start(mut a: App) needs { Mac } {
         // With two taps only, the first one may be another app's shortcut: the pill waits for the second.
         let m = mode()
         if m.hold || m.taps != 2 { Mac.overlay(LISTENING) }
-        Mac.stt_wake()
         Mac.log("listening, microphone ready in ${Mac.now() - a.pressed} ms")
     }
     a.state = .Listening
@@ -161,8 +159,8 @@ fn App.start(mut a: App) needs { Mac } {
 fn App.piece(mut a: App, to_ms: u64) needs { Mac } {
     if a.draft_ms == 0 { a.transcribe(to_ms) }
     a.pieces.push(a.draft.clone())
+    a.piece_ms = std.num.max(to_ms, a.draft_ms) // the draft may have heard past the cut
     a.draft_ms = 0
-    a.piece_ms = to_ms
 }
 
 fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
@@ -173,8 +171,7 @@ fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
 }
 
 fn App.drop_draft(mut a: App) needs { Mac } {
-    if a.draft_ms == 0 { return }
-    Mac.stt_drop(a.session * SLOTS + a.draft.job)
+    if a.draft_ms > 0 && !a.draft.done { Mac.stt_drop(a.session * SLOTS + a.draft.job) }
     a.draft_ms = 0
 }
 

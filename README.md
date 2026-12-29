@@ -4,7 +4,7 @@
 
 Aius Locutius was the Roman god who was only a voice.
 
-Hold ⌃⌥, speak, release: the cleaned text is pasted in the front app. A short tap listens hands-free until the next tap, and Escape cancels. The settings change the shortcut, the hold, and whether one tap, two taps or none start the hands-free mode. Speech is transcribed on the Mac, and only the text goes to Groq, or to Cerebras when Groq is slow or fails. When both fail, the raw text is pasted.
+Hold ⌃⌥, speak, release: the cleaned text is pasted in the front app. A short tap listens hands-free until the next tap, and Escape cancels. The settings change the shortcut, the hold, and whether one tap, two taps or none start the hands-free mode. Speech is transcribed on the Mac, and only the text goes to Cerebras, or to Groq when Cerebras is slow or fails. When both fail, the raw text is pasted.
 
 ![The two waves](docs/vague.gif)
 
