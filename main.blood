@@ -538,7 +538,7 @@ pub fn main() -> u8 {
                     }
                     a.start()
                 }
-            } else if loaded {
+            } else if loaded || a.state != .Idle {
                 a.on(kind, ident)
                 if a.state == .Listening { a.listen() }
                 if a.state == .Closing { a.close_tail() }
