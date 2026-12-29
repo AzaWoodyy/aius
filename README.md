@@ -2,11 +2,11 @@
 
 # Aius
 
-Local-first voice dictation for macOS, written in [Blood](https://github.com/anomalyco/blood) and native Objective-C/C.
+Fast, native voice dictation for macOS, written in [Blood](https://github.com/anomalyco/blood) and native Objective-C/C.
 
 *Aius Locutius* was the Roman god who was only a voice.
 
-Hold ⌃⌥, speak, release: the cleaned text is pasted right at the caret in the front app. A short tap listens hands-free until the next tap or 30 s of silence, and Escape cancels. Speech is transcribed locally on Apple Silicon (Metal). Optional cloud cleanup removes filler words and self-repairs through Cerebras, with adaptive HTTP/3 failover to Groq, and falls back to the local transcript whenever both fail or when you dictate into a password field.
+Hold ⌃⌥, speak, release: your words are pasted right at the caret in the app you are using. A short tap listens hands-free until the next tap or 30 s of silence, and Escape cancels. Speech recognition runs on your Mac's GPU (Apple Silicon, Metal), so audio never leaves your machine. If you add a Cerebras or Groq API key, Aius can also send the transcript (plus up to 10 matching dictionary entries) to remove filler words and self-corrections. You can turn cleanup off at any time, and it is skipped in password fields.
 
 ![The two wave styles: Silk and Dots](docs/vague.gif)
 
@@ -14,9 +14,9 @@ Hold ⌃⌥, speak, release: the cleaned text is pasted right at the caret in th
 
 ## Why Aius
 
-- **Instant and quiet at idle:** 75 MB physical footprint at rest (`−71%` vs initial build), `0.0%` idle CPU with zero background wakeups, and a pre-prepared Direct HAL audio path that keeps macOS's orange mic indicator dark until you press the shortcut.
-- **100% local speech recognition:** runs [Cohere Transcribe 2.0 Nano](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) (`Q8_0`) on Metal via [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) — 11 ms on short words, 92 ms on 2 s clips, and 149–208 ms on 8 s clips across 16, 24, 44.1, and 48 kHz inputs.
-- **Guarded cleanup, not blind rewriting:** when enabled, cleanup prewarms HTTP/3 connections while you speak and hedges adaptively by EWMA latency with a 30 s circuit breaker. Strict local checks reject hijacked answers, dropped clauses, lost negations, lost code/path/URL tokens, and prompt-tag leaks before anything is pasted.
+- **Instant and quiet at rest:** `74.8 MB` memory footprint after launch (`−25%` vs `99.5 MB` earlier build; ~160 MB after prolonged dictation sessions), `0.0%` idle CPU with `0 Hz` wakeups, and a pre-prepared Direct HAL audio path that brings cold microphone start down from a `98 ms` median (`n=57`) to **`45 ms` median (`42–53 ms`)** while keeping macOS's orange mic indicator off at rest.
+- **On-device speech recognition:** runs [Cohere Transcribe 2.0 Nano](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) (`Q8_0`) on Metal via [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) — `11 ms` on short words, `92 ms` on 2 s clips, and `149–208 ms` on 8 s clips across 16, 24, 44.1, and 48 kHz inputs.
+- **Optional guarded cleanup, not blind rewriting:** when enabled with an API key, cleanup prewarms HTTP/3 connections while you speak (`221–334 ms` live on Cerebras) and hedges adaptively by EWMA latency with a 30 s circuit breaker. Strict local checks reject hijacked answers, dropped clauses, lost negations, lost code/path/URL tokens, and prompt-tag leaks before anything is pasted.
 - **Caret-aware pasting:** probes the surrounding text asynchronously so spacing, capitalization, and trailing periods fit seamlessly into prose, code editors, terminals, and search fields, while restoring your clipboard afterwards.
 - **Personal phonetic dictionary:** map proper nouns and technical terms (`Anouk = Anouka, Anouque`) locally and send only up to 10 phonetically matching candidates when cleanup runs.
 - **Flexible shortcuts & hands-free:** customize the shortcut (modifiers, `fn`, function keys, or chords), hold-to-talk, single-tap or double-tap hands-free, and two minimal pill waves (*Silk* and *Dots*, rendered on ping-pong `IOSurface` buffers).
@@ -27,18 +27,18 @@ Hold ⌃⌥, speak, release: the cleaned text is pasted right at the caret in th
 
 Measured on an Apple M4 (16 GB, macOS 27.2) with `cohere-transcribe-2.0-nano-Q8_0.gguf` on Metal.
 
-![Measured performance and architecture](docs/benchmark.png)
+![Measured performance](docs/benchmark.png)
 
 | Metric | Measured on M4 |
 |---|---|
-| Idle memory (`phys_footprint`) | **74.8 MB** (peak 121.6 MB, RSS 103.6 MB) |
-| Idle CoreAnimation memory | **160 KB** (10 regions; Settings & Welcome windows tear down on close) |
-| Idle CPU / wakeups | **0.0% CPU**, **0 wakeups / 2 s** (`NSDate.distantFuture` + `GGML_METAL_NO_RESIDENCY=1`) |
-| Mic hardware at rest | `DeviceIsRunningSomewhere = 0` (Direct HAL pre-prepared, orange dot off) |
-| Local STT — 0.5 s / 0.9 s (`16 kHz`) | **11 ms** / **16 ms** (1 s trailing zero-pad stops short-clip hallucinations) |
-| Local STT — 2.0 s (`16 kHz`) | **92 ms** |
-| Local STT — 8.0 s (`48` / `44.1` / `24 kHz`) | **149 ms** / **173 ms** / **208 ms** (Kaiser `vDSP_desamp` + streaming `AudioConverter`) |
-| Cloud cleanup (Cerebras, offline replay) | **284–376 ms** (~60 ms faster live with HTTP/3 prewarm) |
+| Memory after launch (`phys_footprint`) | **74.8 MB** (vs 99.5 MB before, −25%; ~160 MB after prolonged sessions) |
+| Idle CPU / wakeups | **0.0% CPU**, **0 Hz** wakeups (vs 164 Hz before; `NSDate.distantFuture` + `GGML_METAL_NO_RESIDENCY=1`) |
+| Cold microphone ready | **45 ms** median (`42–53 ms`, `n=5`) vs **98 ms** median (`n=57`) before; orange dot off at rest |
+| Benchmark STT — 0.5 s / 0.9 s (`16 kHz`) | **11 ms** / **16 ms** (1 s trailing zero-pad stops short-clip hallucinations) |
+| Benchmark STT — 2.0 s (`16 kHz`) | **92 ms** |
+| Benchmark STT — 8.0 s (`48` / `44.1` / `24 kHz`) | **149 ms** / **173 ms** / **208 ms** (Kaiser `vDSP_desamp` + streaming `AudioConverter`) |
+| Optional cloud cleanup (Cerebras) | **284–376 ms** offline replay (**221–334 ms** live with HTTP/3 prewarm) |
+| Live release → pasted (42–50 s dictations) | **313–342 ms** (2–37 ms final STT via pause drafts + live Cerebras cleanup) |
 
 ## Privacy & security
 
