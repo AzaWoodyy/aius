@@ -44,13 +44,12 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
         [out appendString:@"\n"];
     }
     NSError *e = nil;
+    [NSFileManager.defaultManager createDirectoryAtPath:words_path().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
     if (![out writeToFile:words_path() atomically:YES encoding:NSUTF8StringEncoding error:&e]) [NSApp presentError:e];
     else known = out;
 }
 - (BOOL)editing { return [window.firstResponder isKindOfClass:NSText.class]; }
-- (void)windowDidBecomeKey:(NSNotification *)n {
-    if (!self.editing) [self load];
-}
+- (void)windowDidBecomeKey:(NSNotification *)n { [self load]; }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)rows.count; }
 - (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)r {
@@ -145,6 +144,7 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
         [v addSubview:s];
         [window center];
     }
+    if (!window.visible) known = nil; // a blank row left behind goes away
     if (![self load]) return;
     [window makeKeyAndOrderFront:nil];
     [NSApp activate];
