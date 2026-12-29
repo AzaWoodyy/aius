@@ -731,8 +731,9 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
             missing_what.stringValue = @"Prêt dans un instant";
             missing_btn.hidden = YES;
         } else {
-            missing_title.stringValue = @"Modèle vocal absent";
-            missing_what.stringValue = @"Place model.gguf dans Application Support/Aius";
+            BOOL bad_file = model_file_bytes() > 0;
+            missing_title.stringValue = bad_file ? @"Modèle vocal illisible" : @"Modèle vocal absent";
+            missing_what.stringValue = bad_file ? @"Remplace model.gguf dans Application Support/Aius" : @"Place model.gguf dans Application Support/Aius";
             missing_btn.title = @"Ouvrir le dossier";
             missing_btn.hidden = NO;
         }
@@ -1364,7 +1365,8 @@ void settings_refresh(void) {
         Knob *b = [Knob knob:@"Ouvrir le dossier" look:LOOK_PUSH target:self action:@selector(open_model_dir)];
         b.frameSize = b.intrinsicContentSize;
         mod_r = b;
-        mod_help = @"Place model.gguf dans Application Support/Aius (chargement auto)";
+        mod_help = model_file_bytes() > 0 ? @"Modèle illisible · remplace model.gguf dans Application Support/Aius"
+                                          : @"Place model.gguf dans Application Support/Aius (chargement auto)";
     }
     [self add_prereq_row:c at:116 height:58 icon:@"waveform" title:@"Modèle vocal local" help:mod_help right:mod_r];
 
@@ -1460,6 +1462,7 @@ void settings_refresh(void) {
     __block BOOL prev_ax = AXIsProcessTrusted();
     __block BOOL prev_mod = model_is_ready();
     __block BOOL prev_loading = model_is_loading();
+    __block uint64_t prev_bytes = model_file_bytes();
     poll = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         Welcome *w = me;
         if (!w || !w->window.visible) { [t invalidate]; return; }
@@ -1468,8 +1471,9 @@ void settings_refresh(void) {
         BOOL a = AXIsProcessTrusted();
         BOOL d = model_is_ready();
         BOOL l = model_is_loading();
-        if (m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading) {
-            prev_mic = m; prev_ax = a; prev_mod = d; prev_loading = l;
+        uint64_t b = model_file_bytes();
+        if (m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading || (!d && b != prev_bytes)) {
+            prev_mic = m; prev_ax = a; prev_mod = d; prev_loading = l; prev_bytes = b;
             status_refresh();
             [w rebuild];
         }

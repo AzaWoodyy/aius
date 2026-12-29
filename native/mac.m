@@ -552,16 +552,22 @@ static NSMutableData *to_16k(NSData *raw, double in_rate) {
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
 static bool model_ready_flag, model_seen_flag, model_reloading_flag, ui_running;
 static NSString *model_file_path;
+static NSDictionary *model_failed_meta;
 
 bool model_is_ready(void) { return model_ready_flag; }
 bool model_is_loading(void) { return !model_seen_flag || model_reloading_flag; }
-uint64_t model_file_bytes(void) {
-    if (!model_file_path.length) return 0;
+static NSDictionary *model_file_meta(void) {
+    if (!model_file_path.length) return nil;
     NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:model_file_path error:nil];
-    return a ? a.fileSize : 0;
+    if (!a || a.fileSize == 0) return nil;
+    return @{@"date" : a.fileModificationDate ?: NSDate.distantPast, @"size" : @(a.fileSize)};
+}
+uint64_t model_file_bytes(void) {
+    NSDictionary *m = model_file_meta();
+    return m ? [m[@"size"] unsignedLongLongValue] : 0;
 }
 
-static void load_model_async(NSString *path, bool initial) {
+static void load_model_async(NSString *path, NSDictionary *meta, bool initial) {
     dispatch_async(stt_queue, ^{
         transcribe_log_set(quiet, NULL);
         transcribe_init_backends_default();
@@ -573,29 +579,34 @@ static void load_model_async(NSString *path, bool initial) {
         }
         bool loaded = stt != NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
+            bool changed = (loaded != model_ready_flag) || !model_seen_flag;
             model_ready_flag = loaded;
             model_seen_flag = true;
             model_reloading_flag = false;
+            model_failed_meta = loaded ? nil : meta;
             status_refresh();
-            settings_refresh();
+            if (changed) settings_refresh();
             if (initial && ui_running) welcome_open_if_needed();
         });
-        post(EV_READY, loaded);
+        if (initial || loaded) post(EV_READY, loaded);
     });
 }
 
 void model_retry_load(void) {
-    if (model_ready_flag || model_reloading_flag || !model_file_path.length || model_file_bytes() == 0) return;
+    if (model_ready_flag || model_reloading_flag || !model_file_path.length) return;
+    NSDictionary *meta = model_file_meta();
+    if (!meta || [meta isEqual:model_failed_meta]) return;
     model_reloading_flag = true;
     status_refresh();
-    load_model_async(model_file_path, false);
+    load_model_async(model_file_path, meta, false);
 }
 
 // Loads the model and runs it once on silence: the first run compiles the GPU programs, about 0.6 s.
 void mac_stt_load(const uint8_t *p, size_t n) {
     NSString *path = str(p, n);
     model_file_path = [path copy];
-    load_model_async(path, true);
+    model_failed_meta = nil;
+    load_model_async(path, model_file_meta(), true);
 }
 void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     double local_rate = rate;
