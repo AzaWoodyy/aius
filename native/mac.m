@@ -371,17 +371,31 @@ void mac_paste(const uint8_t *p, size_t n) {
 // Opening the app again while it runs.
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v { settings_open(PAGE_GENERAL); return NO; }
 @end
-/// The app's icon without its margin, which would leave it tiny in the menu bar.
+/// The icon's ribbon A as a flat shape. The menu bar gives it the colour of its neighbours.
 static NSImage *bar_icon(void) {
-    NSImage *icon = [NSImage imageNamed:@"Aius"] ?: [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:nil];
-    NSImage *small = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:NO drawingHandler:^BOOL(NSRect r) {
-        CGFloat margin = r.size.width * 87 / 850; // in the 1024 pixels of the icon, the plate takes 850
-        NSGraphicsContext.currentContext.imageInterpolation = NSImageInterpolationHigh;
-        [icon drawInRect:NSInsetRect(r, -margin, -margin)];
+    NSImage *flat = [NSImage imageWithSize:NSMakeSize(18, 18) flipped:YES drawingHandler:^BOOL(NSRect r) {
+        // Measured on icon/source.png, where the letter goes from 250 to 770.
+        NSAffineTransform *t = [NSAffineTransform transform];
+        [t translateXBy:r.size.width / 2 yBy:r.size.height / 2];
+        [t scaleBy:r.size.width * 14 / 18 / 520];
+        [t translateXBy:-512 yBy:-510];
+        [t concat];
+        NSRectClip(NSMakeRect(200, 250, 624, 520)); // flat top and feet
+        NSBezierPath *a = [NSBezierPath bezierPath];
+        a.lineWidth = 86;
+        [a moveToPoint:NSMakePoint(286, 820)];
+        [a lineToPoint:NSMakePoint(516, 210)];
+        [a moveToPoint:NSMakePoint(485, 210)];
+        [a lineToPoint:NSMakePoint(640, 600)];
+        [a moveToPoint:NSMakePoint(385, 625)];
+        [a curveToPoint:NSMakePoint(612, 578) controlPoint1:NSMakePoint(470, 668) controlPoint2:NSMakePoint(540, 560)];
+        [a curveToPoint:NSMakePoint(742, 820) controlPoint1:NSMakePoint(680, 596) controlPoint2:NSMakePoint(700, 700)];
+        [a stroke];
         return YES;
     }];
-    small.accessibilityDescription = @"Aius";
-    return small;
+    flat.template = YES;
+    flat.accessibilityDescription = @"Aius";
+    return flat;
 }
 static Menu *menu_target;
 static NSStatusItem *item;
