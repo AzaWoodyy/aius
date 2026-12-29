@@ -6,6 +6,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <stdatomic.h>
+#include "native.h"
 #include "transcribe.h"
 
 enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_CANCEL, EV_QUIT, EV_STT, EV_HTTP, EV_READY };
@@ -45,7 +46,7 @@ void mac_log(const uint8_t *p, size_t n) {
 }
 // The user's own words, one per line, in a file they can edit.
 size_t mac_words(uint8_t *out, size_t cap) {
-    NSData *d = [NSData dataWithContentsOfFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Dicte/mots.txt"]];
+    NSData *d = [NSData dataWithContentsOfFile:words_path()];
     if (d.length > cap) return 0;
     memcpy(out, d.bytes, d.length);
     return d.length;
@@ -121,6 +122,26 @@ size_t mac_levels(uint64_t from_ms, float *out, size_t cap) {
         out[n++] = sqrtf(sum / step);
     }
     return n;
+}
+
+// Goertzel's filter on the last 512 samples, one voice band at a time, from 120 Hz to 5 kHz.
+void audio_bands(float out[BANDS]) {
+    enum { N = 512 };
+    uint64_t end = atomic_load_explicit(&written, memory_order_acquire);
+    memset(out, 0, BANDS * sizeof(float));
+    if (end < session_start + N) return;
+    const float *x = samples + end - N;
+    for (int b = 0; b < BANDS; b++) {
+        double k = 2 * cos(2 * M_PI * 120 * pow(5000.0 / 120, (double)b / (BANDS - 1)) / rate), s1 = 0, s2 = 0;
+        for (int i = 0; i < N; i++) {
+            double s0 = x[i] * (0.5 - 0.5 * cos(2 * M_PI * i / N)) + k * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        double db = 10 * log10((s1 * s1 + s2 * s2 - k * s1 * s2) / (N * N / 16.0) + 1e-12);
+        // High bands carry less energy in speech, so they get more gain.
+        out[b] = (float)fmin(1, fmax(0, (db + 62 + 1.6 * b) / 38));
+    }
 }
 
 // Feeds a recording instead of the microphone, at the speed it was spoken, then releases the key.
@@ -304,49 +325,6 @@ void mac_paste(const uint8_t *p, size_t n) {
     });
 }
 
-// ---- overlay: a small pill at the bottom of the screen ----
-static NSPanel *pill;
-static NSTextField *label;
-static CALayer *dot;
-
-static void pill_make(void) {
-    pill = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 150, 34) styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                                        backing:NSBackingStoreBuffered defer:NO];
-    pill.level = NSStatusWindowLevel;
-    pill.opaque = NO;
-    pill.backgroundColor = NSColor.clearColor;
-    pill.ignoresMouseEvents = YES;
-    pill.hidesOnDeactivate = NO;
-    pill.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
-    NSView *v = pill.contentView;
-    v.wantsLayer = YES;
-    v.layer.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.92].CGColor;
-    v.layer.cornerRadius = 17;
-    dot = [CALayer layer];
-    dot.frame = CGRectMake(17, 12, 10, 10);
-    dot.cornerRadius = 5;
-    [v.layer addSublayer:dot];
-    label = [NSTextField labelWithString:@""];
-    label.frame = NSMakeRect(40, 8, 105, 18);
-    label.textColor = NSColor.whiteColor;
-    label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightMedium];
-    [v addSubview:label];
-}
-// 0 hidden, 1 listening, 2 working, 3 microphone refused.
-void mac_overlay(uint32_t state) {
-    if (state == 0) { [pill orderOut:nil]; return; }
-    label.stringValue = state == 1 ? @"J'écoute" : state == 2 ? @"Je nettoie" : @"Micro bloqué";
-    dot.backgroundColor = (state == 2 ? NSColor.systemBlueColor : NSColor.systemRedColor).CGColor;
-    dot.transform = CATransform3DIdentity;
-    NSRect s = NSScreen.mainScreen.visibleFrame;
-    [pill setFrameOrigin:NSMakePoint(NSMidX(s) - 75, NSMinY(s) + 24)];
-    [pill orderFrontRegardless];
-}
-void mac_overlay_level(float level) {
-    CGFloat k = 1 + MIN(0.9, level * 12);
-    dot.transform = CATransform3DMakeScale(k, k, 1);
-}
-
 // ---- hotkey: control and option held together, watched without ever swallowing a key ----
 static bool held, hotkey_ready;
 // Another key or modifier joined in: this is some other shortcut, until every modifier is up.
@@ -357,7 +335,7 @@ static NSTimeInterval held_since;
 static void on_key(NSEvent *e) {
     if (e.type == NSEventTypeKeyDown) {
         if (e.keyCode == 53) post(EV_CANCEL, 0);
-        else if (held) { held = false; foreign = true; post(EV_CANCEL, 0); }
+        else if (held) { held = false; foreign = true; post(EV_CANCEL, 1); }
         return;
     }
     const NSEventModifierFlags pair = NSEventModifierFlagControl | NSEventModifierFlagOption;
@@ -366,7 +344,7 @@ static void on_key(NSEvent *e) {
     if (f & ~pair) foreign = true;
     uint64_t ms = (uint64_t)((e.timestamp - held_since) * 1000);
     if (f == pair && !held && !foreign) { held = true; held_since = e.timestamp; post(EV_PRESS, 0); }
-    else if (f != pair && held) { held = false; post(foreign && ms < 300 ? EV_CANCEL : EV_RELEASE, ms); }
+    else if (f != pair && held) { held = false; foreign && ms < 300 ? post(EV_CANCEL, 1) : post(EV_RELEASE, ms); } // 300 is TAP_MS in main.blood
 }
 // The system delivers keys only once Accessibility is granted, so this is retried until it is.
 static void hotkey_try(void) {
@@ -374,6 +352,7 @@ static void hotkey_try(void) {
     hotkey_ready = true;
     NSEventMask m = NSEventMaskFlagsChanged | NSEventMaskKeyDown;
     [NSEvent addGlobalMonitorForEventsMatchingMask:m handler:^(NSEvent *e) { on_key(e); }];
+    [NSEvent addLocalMonitorForEventsMatchingMask:m handler:^NSEvent *(NSEvent *e) { on_key(e); return e; }]; // in the dictionary window
     mac_log((const uint8_t *)"hotkey ready", 12);
 }
 
@@ -381,6 +360,7 @@ static void hotkey_try(void) {
 @end
 @implementation Menu
 - (void)quit { post(EV_QUIT, 0); }
+- (void)dictionary { dictionary_open(); }
 @end
 static Menu *menu_target;
 static NSStatusItem *item;
@@ -399,12 +379,24 @@ void mac_init(bool ui) {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     [NSApp finishLaunching];
     if (!ui) return;
-    pill_make();
+    overlay_make();
+    // Without this menu, copy and paste do nothing in the dictionary window.
+    NSMenu *bar = [NSMenu new], *edit = [[NSMenu alloc] initWithTitle:@"Édition"];
+    [edit addItemWithTitle:@"Annuler" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItemWithTitle:@"Couper" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copier" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Coller" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Tout sélectionner" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [edit addItemWithTitle:@"Fermer" action:@selector(performClose:) keyEquivalent:@"w"];
+    [bar addItemWithTitle:@"Édition" action:nil keyEquivalent:@""].submenu = edit;
+    NSApp.mainMenu = bar;
     menu_target = [Menu new];
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     item.button.image = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Dicte"];
     NSMenu *m = [NSMenu new];
     [m addItemWithTitle:@"Dicte : maintiens ⌃⌥ et parle" action:nil keyEquivalent:@""];
+    [m addItemWithTitle:@"Dictionnaire…" action:@selector(dictionary) keyEquivalent:@""].target = menu_target;
+    [m addItem:NSMenuItem.separatorItem];
     [m addItemWithTitle:@"Quitter" action:@selector(quit) keyEquivalent:@""].target = menu_target;
     item.menu = m;
     [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {}];

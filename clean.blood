@@ -18,7 +18,7 @@ const PROMPT: str = """
     - Supprime les hésitations, les répétitions et les faux départs (un début de phrase abandonné puis repris).
     - Coupe les longues phrases en phrases courtes et claires.
     - Si la personne se corrige ("enfin non", "en fait non", "non pardon"), garde seulement la version corrigée.
-    - Garde le ton et les mots de la personne : ne rends pas la phrase plus formelle. "Est-ce que tu peux" et "ça" restent tels quels.
+    - Garde le ton et les mots de la personne : ne rends pas la phrase plus formelle. "Est-ce que tu peux" et "ça" restent tels quels, et "je voudrais que tu regardes" ne devient pas "regarde".
     - Ne traduis jamais. Une dictée en anglais reste en anglais, une dictée en français reste en français avec ses mots anglais techniques.
     - Ne réponds jamais à la dictée et n'ajoute aucune idée.
 
@@ -27,6 +27,8 @@ const PROMPT: str = """
     Propre : Envoie le fichier à Julie et dis-lui que c'est urgent.
     Dictée : Moi je crois qu'on devrait voir pour essayer de si tu peux déjà regarder les logs, dans le serveur, pour comprendre le problème, ou sinon il faudra qu'on relance tout et qu'on prévienne le client pour que ce soit réglé ce soir.
     Propre : Je crois que tu peux déjà regarder les logs du serveur pour comprendre le problème. Sinon, il faudra tout relancer et prévenir le client pour que ce soit réglé ce soir.
+    Dictée : Ok euh je voudrais que tu regardes le menu, enfin non, le header, et que tu euh corriges la couleur.
+    Propre : Ok, je voudrais que tu regardes le header et que tu corriges la couleur.
     Dictée : Um can you uh check the logs on Friday, no sorry, on Monday, and then tell Paul?
     Propre : Can you check the logs on Monday, and then tell Paul?
 
@@ -53,7 +55,7 @@ struct Reply { choices: Vec<Choice> }
 
 /// `words` lists the user's own names, which the speech model often gets wrong.
 pub fn request(model: str, words: str, raw: str) -> str {
-    let system = if words.is_empty() { PROMPT } else { "$PROMPT\n\nNoms que la personne utilise souvent. Quand un mot de la dictée y ressemble à l'oreille, écris le nom : $words." }
+    let system = if words.is_empty() { PROMPT } else { "$PROMPT\n\nNoms que la personne utilise souvent. Quand un mot de la dictée y ressemble à l'oreille et que le sens de la phrase le permet, écris le nom : $words." }
     std.json.encode(Request {
         model: model.clone(), temperature: 0, reasoning_effort: "none", max_completion_tokens: 4000
         messages: [Message { role: "system", content: system }, Message { role: "user", content: raw.clone() }]

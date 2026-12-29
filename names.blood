@@ -19,10 +19,18 @@ pub fn parse(text: str) -> Vec<Name> {
     out
 }
 
-/// The names alone, for the prompt.
-pub fn list(names: Vec<Name>) -> str {
+/// One or two letters, such as `R` for Air, also occur on their own. Only the language model can
+/// tell from the sentence, so these are never replaced blindly.
+fn ambiguous(heard: str) -> bool { heard.len() <= 2 }
+
+/// The names for the prompt, each with its ambiguous forms: `Air (parfois transcrit "R"), Raycast`.
+pub fn prompt(names: Vec<Name>) -> str {
     let all: Vec<str> = []
-    for n in names { all.push(n.name.clone()) }
+    for n in names {
+        let short: Vec<str> = []
+        for h in n.heard { if ambiguous(h) { short.push("\"$h\"") } }
+        all.push(if short.is_empty() { n.name.clone() } else { "${n.name} (parfois transcrit ${std.text.join(short, " ou ")})" })
+    }
     std.text.join(all, ", ")
 }
 
@@ -35,7 +43,9 @@ fn replace_word(text: str, from: str, to: str) -> str {
     let out = ""
     let done: u64 = 0
     let search: u64 = 0
-    while (try text.find_from(from, search)).ok() is .Some(i) {
+    let low = std.text.ascii_lower_str(text)
+    let want = std.text.ascii_lower_str(from)
+    while (try low.find_from(want, search)).ok() is .Some(i) {
         let end = i + from.len()
         let whole = (i == 0 || !in_word(text.byte(i - 1))) && (end == text.len() || !in_word(text.byte(end)))
         if whole {
@@ -52,15 +62,21 @@ fn replace_word(text: str, from: str, to: str) -> str {
 pub fn fix(text: str, names: Vec<Name>) -> str {
     let out = text.clone()
     for n in names {
-        for h in n.heard { out = replace_word(out, h, n.name) }
+        for h in n.heard { if !ambiguous(h) { out = replace_word(out, h, n.name) } }
     }
     out
 }
 
 test "replaces whole heard words only" {
     let n = parse("Handy = Andy, Andi\n\nRaycast\n")
-    assert list(n) == "Handy, Raycast"
+    assert prompt(n) == "Handy, Raycast"
     assert fix("Andy, l'Andi et Andyman. Sandy ? Andy", n) == "Handy, l'Handy et Andyman. Sandy ? Handy"
     assert fix("Andyé", n) == "Andyé"
     assert fix("", n) == ""
+}
+
+test "case does not matter, and one or two letters are left to the language model" {
+    let n = parse("Air = R\nHex = X, Aix\nretrigger = au trigger")
+    assert fix("Au trigger de R et aix", n) == "retrigger de R et Hex"
+    assert prompt(n) == "Air (parfois transcrit \"R\"), Hex (parfois transcrit \"X\"), retrigger"
 }

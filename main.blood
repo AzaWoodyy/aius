@@ -26,7 +26,6 @@ extern service Mac {
     fn take(ident: u64, mut out: [u8]) -> u64 = "mac_take"
     fn paste(text: [u8]) = "mac_paste"
     fn overlay(state: u32) = "mac_overlay"
-    fn overlay_level(level: f32) = "mac_overlay_level"
 }
 
 const PRESS: u32 = 1
@@ -37,7 +36,7 @@ const STT: u32 = 5
 const HTTP: u32 = 6
 const READY: u32 = 7
 
-/// A press shorter than this keeps listening until the next press, for hands-free dictation.
+/// The keyboard code in mac.m knows this value too. A press shorter than this keeps listening until the next press, for hands-free dictation.
 const TAP_MS: u64 = 300
 /// Identifiers: `session * SLOTS + slot`. Speech pieces use the low slots, providers the high ones.
 const SLOTS: u64 = 1000
@@ -163,7 +162,7 @@ fn App.advance(mut a: App) needs { Mac } {
         .GiveUp => a.deliver(a.raw.clone(), "brut")
         .Ask => {
             let p = a.providers[a.race.asked].clone()
-            Mac.send(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p.url, p.name, clean.request(p.model, names.list(a.names), a.raw))
+            Mac.send(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p.url, p.name, clean.request(p.model, names.prompt(a.names), a.raw))
             a.race.asked += 1
         }
     }
@@ -202,11 +201,9 @@ fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
     a.idle()
 }
 
-/// While the user speaks: grow the overlay's dot and transcribe each phrase that ended in a pause.
+/// While the user speaks: transcribe each phrase that ended in a pause.
 fn App.listen(mut a: App) needs { Mac } {
     let levels = levels_from(a.piece_ms)
-    let n = levels.len()
-    if !a.offline && n > 0 { Mac.overlay_level(levels[n - 1]) }
     if cut.at(levels) is .Some(frame) {
         let to = a.piece_ms + frame * cut.FRAME_MS
         // The model invents words on silence, so a silent stretch is dropped.
@@ -219,11 +216,10 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
     if kind == PRESS {
         if a.state == .Idle { a.start() } else if a.state == .Listening { a.finish() }
     } else if kind == RELEASE {
-        // A refused microphone leaves its message up while the keys are down.
-        if a.state == .Idle && !a.offline { Mac.overlay(0) }
         if a.state != .Listening || a.hands_free { return }
         if !a.offline && ident < TAP_MS { a.hands_free = true } else { a.finish() }
-    } else if kind == CANCEL && a.state != .Idle {
+    } else if kind == CANCEL && (a.state == .Listening || (a.state != .Idle && ident == 0)) {
+        // 0 is Escape. 1 is another shortcut, which must not discard a dictation that already ended.
         Mac.log("cancelled")
         a.idle()
     } else if kind == STT {
