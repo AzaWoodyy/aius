@@ -11,7 +11,9 @@ extern service Mac {
     fn taps() -> u32 = "mac_taps"
     fn cleanup() -> bool = "mac_cleanup"
     fn log(line: [u8]) = "mac_log"
+    fn words_ver() -> u64 = "mac_words_ver"
     fn words(mut out: [u8]) -> u64 = "mac_words"
+    fn active(on: bool) = "mac_active"
     fn close() = "mac_close"
     fn history(line: [u8]) = "mac_history"
     fn audio_start() -> bool = "mac_audio_start"
@@ -99,6 +101,9 @@ struct App {
     audio_ms: u64 = 0
     /// Where the piece being spoken starts.
     piece_ms: u64 = 0
+    /// Cursor of audio levels already fed into `cut_state` for the current piece.
+    levels_ms: u64 = 0
+    cut_state: cut.CutState = cut.CutState {}
     pieces: Vec<Piece> = []
     jobs: u64 = 0
     /// The piece as it stood at the last short silence, in case the user was done. It stops at `draft_ms`, 0 for no draft.
@@ -106,24 +111,36 @@ struct App {
     draft_ms: u64 = 0
     raw: str = ""
     names: Vec<names.Name> = []
+    names_ver: u64 = 0
+    names_loaded: bool = false
     raw_at: u64 = 0
     race: race.Race = race.Race {}
+    /// Reusable FFI scratch buffers so listening/transcribing avoid per-tick heap allocations.
+    text_buf: Vec<u8> = Vec.filled(262_144, 0)
+    level_buf: Vec<f32> = Vec.filled(1024, 0.0)
+    caret_buf: Vec<u8> = Vec.filled(128, 0)
     /// The offline result.
     printed: str = ""
 }
 
-fn take_text(ident: u64) -> str needs { Mac } {
-    let buf: Vec<u8> = Vec.filled(262_144, 0)
-    let n = Mac.take(ident, mut buf)
-    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => { Mac.log("a result is not UTF-8"); "" } }
+fn App.take_text(mut a: App, ident: u64) -> str needs { Mac } {
+    let n = Mac.take(ident, mut a.text_buf)
+    try { std.text.from_utf8_slice(a.text_buf[0..n])? } catch { std.Malformed { .. } => { Mac.log("a result is not UTF-8"); "" } }
 }
 
-/// The user's own names, read again at each dictation so an edit applies at once.
-fn own_names() -> Vec<names.Name> needs { Mac } {
-    let buf: Vec<u8> = Vec.filled(262_144, 0)
-    let n = Mac.words(mut buf)
-    let text = try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => { Mac.log("mots.txt is not UTF-8"); "" } }
-    names.parse(text)
+/// The user's own names, re-read only when `mots.txt` changed on disk.
+fn App.refresh_names(mut a: App) needs { Mac } {
+    let ver = Mac.words_ver()
+    if a.names_loaded && ver == a.names_ver { return }
+    a.names_ver = ver
+    a.names_loaded = true
+    if ver == 0 {
+        a.names = []
+        return
+    }
+    let n = Mac.words(mut a.text_buf)
+    let text = try { std.text.from_utf8_slice(a.text_buf[0..n])? } catch { std.Malformed { .. } => { Mac.log("mots.txt is not UTF-8"); "" } }
+    a.names = names.parse(text)
 }
 
 /// The services that can clean, read again at each dictation: none when the user turned the cleanup off.
@@ -136,10 +153,15 @@ fn usable(offline: bool) -> Vec<clean.Provider> needs { Mac } {
 
 fn mode() -> press.Mode needs { Mac } { press.Mode { hold: Mac.hold(), taps: Mac.taps() } }
 
-fn levels_from(ms: u64) -> Vec<f32> needs { Mac } {
-    let buf: Vec<f32> = Vec.filled(45_000, 0.0)
-    let n = Mac.levels(ms, mut buf)
-    buf.slice(0, n)
+/// Drains only newly available 20 ms frames into `a.cut_state` in O(delta) with zero allocations.
+fn App.feed_levels(mut a: App) needs { Mac } {
+    loop {
+        let n = Mac.levels(a.levels_ms, mut a.level_buf)
+        if n == 0 { break }
+        for i in 0..n { a.cut_state.push(a.level_buf[i]) }
+        a.levels_ms += n * cut.FRAME_MS
+        if n < a.level_buf.len() { break }
+    }
 }
 
 fn App.cancel_requests(a: App) needs { Mac } {
@@ -155,6 +177,7 @@ fn App.idle(mut a: App, pill: u32) needs { Mac } {
     if !a.offline {
         Mac.audio_stop()
         Mac.overlay(pill)
+        Mac.active(false)
     }
 }
 
@@ -231,16 +254,20 @@ fn App.start(mut a: App) needs { Mac } {
     a.queued = .None
     a.providers = usable(a.offline)
     a.piece_ms = 0
+    a.levels_ms = 0
+    a.cut_state.reset()
     a.pieces = []
     a.jobs = 0
     a.race = race.Race {}
-    a.names = own_names()
+    a.refresh_names()
     if !a.offline {
+        Mac.active(true)
         for p in a.providers { Mac.prewarm(p.url) }
         Mac.audio_hold()
         if !Mac.audio_start() {
             Mac.log("microphone unavailable")
             Mac.overlay(BLOCKED)
+            Mac.active(false)
             return
         }
         // With two taps only, the first one may be another app's shortcut: the pill waits for the second.
@@ -256,12 +283,15 @@ fn App.piece(mut a: App, to_ms: u64) needs { Mac } {
     if a.draft_ms == 0 { a.transcribe(to_ms) }
     a.pieces.push(a.draft.clone())
     a.piece_ms = std.num.max(to_ms, a.draft_ms) // the draft may have heard past the cut
+    a.levels_ms = a.piece_ms
+    a.cut_state.reset()
     a.draft_ms = 0
 }
 
 fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
     a.draft = Piece { job: a.jobs }
     a.draft_ms = to_ms
+    a.cut_state.mark_draft((to_ms - a.piece_ms) / cut.FRAME_MS)
     a.jobs += 1
     Mac.stt(a.session * SLOTS + a.draft.job, a.piece_ms, to_ms)
 }
@@ -269,20 +299,21 @@ fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
 fn App.drop_draft(mut a: App) needs { Mac } {
     if a.draft_ms > 0 && !a.draft.done { Mac.stt_drop(a.session * SLOTS + a.draft.job) }
     a.draft_ms = 0
+    a.cut_state.clear_draft()
 }
 
 /// A draft only stands while nothing was said after it.
-fn App.check_draft(mut a: App, levels: [f32]) needs { Mac } {
-    if a.draft_ms > 0 && cut.spoke(levels, (a.draft_ms - a.piece_ms) / cut.FRAME_MS) { a.drop_draft() }
+fn App.check_draft(mut a: App) needs { Mac } {
+    if a.draft_ms > 0 && a.cut_state.spoke_after_draft() { a.drop_draft() }
 }
 
 fn App.commit_finish(mut a: App) needs { Mac } {
     a.audio_ms = Mac.audio_ms()
     a.state = .Transcribing
     // A silent tail would make the speech model invent words.
-    let levels = levels_from(a.piece_ms)
-    a.check_draft(levels)
-    if cut.peak(levels) > cut.SILENCE { a.piece(a.audio_ms) }
+    a.feed_levels()
+    a.check_draft()
+    if a.cut_state.peak_val > cut.SILENCE { a.piece(a.audio_ms) }
     a.maybe_clean()
 }
 
@@ -292,9 +323,9 @@ fn App.finish(mut a: App) needs { Mac } {
         Mac.overlay(CLEANING)
         Mac.caret_probe(a.session)
     }
-    let levels = levels_from(a.piece_ms)
-    a.check_draft(levels)
-    if a.offline || a.draft_ms > 0 || cut.quiet_tail(levels) || Mac.audio_full() {
+    a.feed_levels()
+    a.check_draft()
+    if a.offline || a.draft_ms > 0 || a.cut_state.quiet_tail() || Mac.audio_full() {
         a.commit_finish()
     } else {
         a.state = .Closing
@@ -302,8 +333,8 @@ fn App.finish(mut a: App) needs { Mac } {
 }
 
 fn App.close_tail(mut a: App) needs { Mac } {
-    let levels = levels_from(a.piece_ms)
-    if Mac.now() - a.released >= POST_ROLL_MS || cut.quiet_tail(levels) || Mac.audio_full() {
+    a.feed_levels()
+    if Mac.now() - a.released >= POST_ROLL_MS || a.cut_state.quiet_tail() || Mac.audio_full() {
         a.commit_finish()
     }
 }
@@ -342,7 +373,7 @@ fn App.advance(mut a: App) needs { Mac } {
 
 fn App.answered(mut a: App, ident: u64) needs { Mac } {
     let status = Mac.status(ident)
-    let body = take_text(ident)
+    let body = a.take_text(ident)
     if ident / SLOTS != a.session || a.state != .Cleaning { return }
     let name = a.providers[ident % SLOTS - PROVIDER_SLOT].name.clone()
     match clean.check(status, body, a.raw) {
@@ -355,13 +386,11 @@ fn App.answered(mut a: App, ident: u64) needs { Mac } {
     }
 }
 
-fn App.fit_paste(a: App, text: str) -> str needs { Mac } {
-    let bbuf: Vec<u8> = Vec.filled(128, 0)
-    let abuf: Vec<u8> = Vec.filled(128, 0)
-    let bn = Mac.caret_before(a.session, mut bbuf)
-    let an = Mac.caret_after(a.session, mut abuf)
-    let before = try { std.text.from_utf8_slice(bbuf[0..bn])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
-    let after = try { std.text.from_utf8_slice(abuf[0..an])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
+fn App.fit_paste(mut a: App, text: str) -> str needs { Mac } {
+    let bn = Mac.caret_before(a.session, mut a.caret_buf)
+    let before = try { std.text.from_utf8_slice(a.caret_buf[0..bn])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
+    let an = Mac.caret_after(a.session, mut a.caret_buf)
+    let after = try { std.text.from_utf8_slice(a.caret_buf[0..an])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
     let kind = fit.app_kind(Mac.caret_kind(a.session))
     let stitched = fit.stitch(before, after, kind, a.names, text)
     if stitched.is_empty() { text.clone() } else { stitched }
@@ -395,20 +424,26 @@ fn App.listen(mut a: App) needs { Mac } {
         a.idle(HIDDEN)
         return
     }
-    let levels = levels_from(a.piece_ms)
-    if cut.last_loud(levels) is .Some(frame) {
+    a.feed_levels()
+    if a.cut_state.last_loud() is .Some(frame) {
         let to = a.piece_ms + frame * cut.FRAME_MS
         if to > a.heard_ms {
             a.heard_ms = to
             a.heard_at = Mac.now()
         }
     }
-    a.check_draft(levels)
-    if a.draft_ms == 0 && cut.paused(levels) { a.transcribe(a.piece_ms + levels.len() * cut.FRAME_MS) }
-    if cut.at(levels) is .Some(frame) {
+    a.check_draft()
+    if a.draft_ms == 0 && a.cut_state.paused() { a.transcribe(a.piece_ms + a.cut_state.count * cut.FRAME_MS) }
+    if a.cut_state.at() is .Some(frame) {
         let to = a.piece_ms + frame * cut.FRAME_MS
         // The model invents words on silence, so a silent stretch is dropped.
-        if cut.peak(levels) > cut.SILENCE { a.piece(to) } else { a.piece_ms = to }
+        if a.cut_state.peak_val > cut.SILENCE {
+            a.piece(to)
+        } else {
+            a.piece_ms = to
+            a.levels_ms = to
+            a.cut_state.reset()
+        }
     }
     if a.hands_free && !a.offline && Mac.now() >= a.heard_at + SILENCE_STOP_MS {
         Mac.log("hands-free silence timeout")
@@ -455,7 +490,7 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
     } else if kind == FINISH && a.state == .Listening {
         a.finish()
     } else if kind == STT {
-        let text = take_text(ident)
+        let text = a.take_text(ident)
         if ident / SLOTS != a.session { return }
         let heard = Piece { job: ident % SLOTS, done: true, text }
         if a.draft_ms > 0 && a.draft.job == heard.job { a.draft = heard.clone() }
@@ -463,6 +498,14 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         a.maybe_clean()
     } else if kind == HTTP {
         a.answered(ident)
+    }
+}
+
+fn App.wait_ms(a: App) -> u32 needs { Mac } {
+    match a.state {
+        .Idle | .Transcribing => 0
+        .Listening | .Closing => 20
+        .Cleaning => race.next_ms(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len())
     }
 }
 
@@ -479,7 +522,7 @@ pub fn main() -> u8 {
         let ready_seen = false
         loop {
             let ident: u64 = 0
-            let kind = Mac.next(if a.state == .Idle { 500 } else { 20 }, mut ident, !offline)
+            let kind = Mac.next(a.wait_ms(), mut ident, !offline)
             if kind == QUIT {
                 Mac.close()
                 return 0

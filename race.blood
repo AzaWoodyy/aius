@@ -18,11 +18,27 @@ pub fn step(r: Race, elapsed: u64, size: u64, providers: u64) -> Step {
     .Wait
 }
 
+/// Milliseconds until the next hedge or give-up deadline, so `.Cleaning` sleeps without 50 Hz polling.
+pub fn next_ms(r: Race, elapsed: u64, size: u64, providers: u64) -> u32 {
+    let giveup = 2500 + size * 2
+    if elapsed > giveup || r.failed == providers || providers == 0 { return 1 }
+    let deadline = giveup + 1
+    if r.asked < providers {
+        if r.asked == r.failed { return 1 }
+        let hedge = HEDGE_MS * r.asked + 1
+        if hedge < deadline { deadline = hedge }
+    }
+    let rem = if deadline > elapsed { deadline - elapsed } else { 1 }
+    if rem > 60_000 { 60_000 } else { rem.to_u32() }
+}
+
 test "asks one provider, then the backup once the first is slow or has failed" {
     assert step(Race {}, 0, 100, 2) == .Ask
     assert step(Race { asked: 1 }, 300, 100, 2) == .Wait
     assert step(Race { asked: 1 }, 401, 100, 2) == .Ask
     assert step(Race { asked: 1, failed: 1 }, 50, 100, 2) == .Ask
+    assert next_ms(Race { asked: 1 }, 100, 100, 2) == 301
+    assert next_ms(Race { asked: 2 }, 500, 100, 2) == 2201
 }
 
 test "gives up when all failed or time is out" {

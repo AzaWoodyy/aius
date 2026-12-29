@@ -17,6 +17,93 @@ pub const SILENCE: f32 = 0.003
 const PAUSE_CAP: f32 = 0.006
 const RESUME_CAP: f32 = 0.008
 
+/// Incremental O(1) pause/level tracker, mathematically equivalent to rescanning the full piece levels vector.
+pub struct CutState {
+    pub count: u64 = 0
+    pub peak_val: f32 = 0.0
+    pub held_max: f32 = 0.0
+    pub last_loud_frame: u64 = 0
+    pub draft_frame: u64 = 0
+    pub has_draft: bool = false
+    pub after_draft_max: f32 = 0.0
+    ring: Vec<f32> = Vec.filled(PAUSE_FRAMES, 0.0)
+}
+
+pub fn CutState.reset(mut s: CutState) {
+    s.count = 0
+    s.peak_val = 0.0
+    s.held_max = 0.0
+    s.last_loud_frame = 0
+    s.draft_frame = 0
+    s.has_draft = false
+    s.after_draft_max = 0.0
+}
+
+pub fn CutState.mark_draft(mut s: CutState, frame: u64) {
+    s.draft_frame = frame
+    s.has_draft = true
+    s.after_draft_max = 0.0
+}
+
+pub fn CutState.clear_draft(mut s: CutState) {
+    s.has_draft = false
+    s.after_draft_max = 0.0
+}
+
+pub fn CutState.push(mut s: CutState, level: f32) {
+    let idx = s.count
+    s.ring[idx % PAUSE_FRAMES] = level
+    s.count = idx + 1
+    if level > s.peak_val { s.peak_val = level }
+    if level > SILENCE { s.last_loud_frame = s.count }
+    if s.has_draft && idx >= s.draft_frame && level > s.after_draft_max { s.after_draft_max = level }
+    if s.count >= HELD_FRAMES {
+        let low = level
+        for k in 1..HELD_FRAMES {
+            let v = s.ring[(s.count - 1 - k) % PAUSE_FRAMES]
+            if v < low { low = v }
+        }
+        if low > s.held_max { s.held_max = low }
+    }
+}
+
+fn CutState.tail_quiet(s: CutState, frames: u64, limit: f32) -> bool {
+    for k in 0..frames {
+        if s.ring[(s.count - 1 - k) % PAUSE_FRAMES] > limit { return false }
+    }
+    true
+}
+
+fn CutState.pause_limit(s: CutState) -> f32 {
+    std.num.min(PAUSE_CAP, std.num.max(SILENCE, s.held_max * 0.02))
+}
+
+fn CutState.resume_limit(s: CutState) -> f32 {
+    std.num.min(RESUME_CAP, std.num.max(SILENCE, s.held_max * 0.03))
+}
+
+pub fn CutState.paused(s: CutState) -> bool {
+    s.count > QUIET_FRAMES && s.held_max > SILENCE && s.tail_quiet(QUIET_FRAMES, s.pause_limit())
+}
+
+pub fn CutState.quiet_tail(s: CutState) -> bool {
+    s.count < TAIL_QUIET_FRAMES || s.tail_quiet(TAIL_QUIET_FRAMES, s.pause_limit())
+}
+
+pub fn CutState.spoke_after_draft(s: CutState) -> bool {
+    s.has_draft && s.draft_frame < s.count && s.after_draft_max > s.resume_limit()
+}
+
+pub fn CutState.at(s: CutState) -> Option<u64> {
+    if s.count < MIN_FRAMES { return .None }
+    if !s.tail_quiet(PAUSE_FRAMES, std.num.max(SILENCE, s.held_max * 0.1)) { return .None }
+    .Some(s.count - PAUSE_FRAMES / 2)
+}
+
+pub fn CutState.last_loud(s: CutState) -> Option<u64> {
+    if s.last_loud_frame == 0 { .None } else { .Some(s.last_loud_frame) }
+}
+
 pub fn peak(levels: [f32]) -> f32 {
     let top: f32 = 0.0
     for l in levels { if l > top { top = l } }
@@ -174,4 +261,30 @@ test "last_loud finds the end of the latest speech frame" {
     assert last_loud(quiet_v).is_none()
     let mixed: Vec<f32> = [0.001, 0.05, 0.002, 0.004, 0.001, 0.001]
     assert last_loud(mixed) == .Some(4)
+}
+
+test "incremental CutState matches pure functions across knocks, drafts, pauses, and long cuts" {
+    let cs = CutState {}
+    let v: Vec<f32> = []
+    // Knock + speech + soft resume + long pause
+    for _ in 0..3 { v.push(0.7); cs.push(0.7) }
+    for _ in 0..80 { v.push(0.5); cs.push(0.5) }
+    for _ in 0..9 { v.push(0.001); cs.push(0.001) }
+    assert cs.paused() == paused(v) && cs.paused()
+    assert cs.quiet_tail() == quiet_tail(v) && cs.quiet_tail()
+    assert cs.last_loud() == last_loud(v)
+    let df = v.len()
+    cs.mark_draft(df)
+    v.push(0.007); cs.push(0.007)
+    assert cs.spoke_after_draft() == spoke(v, df) && !cs.spoke_after_draft()
+    v.push(0.01); cs.push(0.01)
+    assert cs.spoke_after_draft() == spoke(v, df) && cs.spoke_after_draft()
+    assert cs.paused() == paused(v) && !cs.paused()
+    assert cs.quiet_tail() == quiet_tail(v) && !cs.quiet_tail()
+    cs.clear_draft()
+    for _ in 0..550 { v.push(0.1); cs.push(0.1) }
+    assert cs.at() == at(v) && cs.at().is_none()
+    for _ in 0..30 { v.push(0.001); cs.push(0.001) }
+    assert cs.at() == at(v) && cs.at() == .Some(v.len() - 15)
+    assert cs.peak_val == peak(v)
 }

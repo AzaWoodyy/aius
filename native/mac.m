@@ -10,6 +10,7 @@
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <stdatomic.h>
+#include <sys/stat.h>
 #include "native.h"
 #include "transcribe.h"
 
@@ -52,12 +53,27 @@ void note(NSString *line) {
 void mac_log(const uint8_t *p, size_t n) { note(str(p, n)); }
 
 NSString *data_path(NSString *name) { return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Aius"] stringByAppendingPathComponent:name]; }
+uint64_t mac_words_ver(void) {
+    struct stat st;
+    if (stat(data_path(@"mots.txt").fileSystemRepresentation, &st) != 0 || st.st_size <= 0) return 0;
+    uint64_t h = ((uint64_t)st.st_mtimespec.tv_sec * 1000003ULL) ^ ((uint64_t)st.st_mtimespec.tv_nsec * 31ULL) ^ ((uint64_t)st.st_size << 32);
+    return h ? h : 1;
+}
 // The user's own words, one per line, in a file they can edit.
 size_t mac_words(uint8_t *out, size_t cap) {
     NSData *d = [NSData dataWithContentsOfFile:data_path(@"mots.txt")];
     if (d.length > cap) { note(@"mots.txt is too long"); return 0; }
     if (d.length) memcpy(out, d.bytes, d.length);
     return d.length;
+}
+static id<NSObject> app_activity;
+void mac_active(bool on) {
+    if (on && !app_activity) {
+        app_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep reason:@"Active dictation"];
+    } else if (!on && app_activity) {
+        [NSProcessInfo.processInfo endActivity:app_activity];
+        app_activity = nil;
+    }
 }
 
 static bool in_secure_field(void) {
@@ -430,7 +446,7 @@ bool mac_audio_full(void) { return atomic_load(&written) + (uint64_t)rate > (uin
 // One DC-removed AC-RMS level per 20 ms from `from_ms` on.
 size_t mac_levels(uint64_t from_ms, float *out, size_t cap) {
     uint64_t end = atomic_load_explicit(&written, memory_order_acquire), step = (uint64_t)(rate / 50), at = session_start + (uint64_t)(from_ms * rate / 1000);
-    if (step == 0) return 0;
+    if (step == 0 || at >= end) return 0;
     size_t n = 0;
     for (; n < cap && at + step <= end; at += step) {
         float mean = 0;
@@ -1310,11 +1326,11 @@ void mac_init(bool ui) {
     status_refresh();
 }
 
-// Waits up to `ms` for the next event while the interface keeps running.
+// Waits up to `ms` for the next event while the interface keeps running (`ms == 0` waits indefinitely without polling).
 uint32_t mac_next(uint32_t ms, uint64_t *ident, bool ui) {
     @autoreleasepool {
         if (ui) shortcut_try();
-        NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
+        NSDate *until = ms == 0 ? NSDate.distantFuture : [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
         for (;;) {
             @synchronized(queue) {
                 if (queue.count) {
