@@ -5,8 +5,8 @@ pub struct Provider { pub name: str, pub url: str, pub model: str }
 
 pub fn providers() -> Vec<Provider> {
     [
-        Provider { name: "groq", url: "https://api.groq.com/openai/v1", model: "qwen/qwen3.8-27b" },
         Provider { name: "cerebras", url: "https://api.cerebras.ai/v1", model: "qwen-3.8-27b" },
+        Provider { name: "groq", url: "https://api.groq.com/openai/v1", model: "qwen/qwen3.8-27b" },
     ]
 }
 

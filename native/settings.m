@@ -279,7 +279,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     [self row:c at:0 height:60 title:@"Nettoyer le texte" help:@"Enlève les euh et les répétitions, remet la ponctuation" right:k];
     [self heading:@"Services" at:192];
     c = [self card:218 rows:@[ @60, @60 ]];
-    NSArray *services = @[ @"groq", @"cerebras" ], *names = @[ @"Groq", @"Cerebras" ], *help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
+    NSArray *services = @[ @"cerebras", @"groq" ], *names = @[ @"Cerebras", @"Groq" ], *help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
     key = nil;
     for (NSUInteger i = 0; i < 2; i++) {
         BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);

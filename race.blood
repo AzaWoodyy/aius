@@ -1,8 +1,8 @@
 /// Decides when to ask the backup provider and when to give up, from elapsed time alone.
 namespace aius.race
 
-/// A healthy provider answers in 0.2 to 0.5 s, so silence past this point gets a second request.
-const HEDGE_MS: u64 = 700
+/// A healthy provider answers in 0.2 to 0.3 s, so silence past this point gets a second request.
+const HEDGE_MS: u64 = 400
 
 @derive(Copy)
 pub struct Race { pub asked: u64 = 0, pub failed: u64 = 0 }
@@ -21,7 +21,7 @@ pub fn step(r: Race, elapsed: u64, size: u64, providers: u64) -> Step {
 test "asks one provider, then the backup once the first is slow or has failed" {
     assert step(Race {}, 0, 100, 2) == .Ask
     assert step(Race { asked: 1 }, 300, 100, 2) == .Wait
-    assert step(Race { asked: 1 }, 701, 100, 2) == .Ask
+    assert step(Race { asked: 1 }, 401, 100, 2) == .Ask
     assert step(Race { asked: 1, failed: 1 }, 50, 100, 2) == .Ask
 }
 
