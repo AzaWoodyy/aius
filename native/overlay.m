@@ -15,7 +15,7 @@ static CADisplayLink *display;
 static uint32_t state;
 static double since;
 
-NSView *overlay_view(void) { return pill.contentView; }
+static void overlay_frame(double t);
 
 @interface Ticker : NSObject
 @end
@@ -58,7 +58,7 @@ void overlay_make(void) {
     [display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
-void overlay_frame(double t) {
+static void overlay_frame(double t) {
     static double last;
     // Speeds are per 60 Hz frame, so a 120 Hz screen moves the same.
     double frames = fmin(4, fmax(0.25, (t - last) * 60));

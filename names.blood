@@ -21,7 +21,11 @@ pub fn parse(text: str) -> Vec<Name> {
 
 /// One or two letters, such as `R` for Air, also occur on their own. Only the language model can
 /// tell from the sentence, so these are never replaced blindly.
-fn ambiguous(heard: str) -> bool { heard.len() <= 2 }
+fn ambiguous(heard: str) -> bool {
+    let letters: u64 = 0
+    for _ in heard.chars() { letters += 1 }
+    letters <= 2
+}
 
 /// The names for the prompt, each with its ambiguous forms: `Air (parfois transcrit "R"), Raycast`.
 pub fn prompt(names: Vec<Name>) -> str {
@@ -79,4 +83,7 @@ test "case does not matter, and one or two letters are left to the language mode
     let n = parse("Air = R\nHex = X, Aix\nretrigger = au trigger")
     assert fix("Au trigger de R et aix", n) == "retrigger de R et Hex"
     assert prompt(n) == "Air (parfois transcrit \"R\"), Hex (parfois transcrit \"X\"), retrigger"
+    let accents = parse("Dès = dé")
+    assert fix("un dé", accents) == "un dé"
+    assert prompt(accents) == "Dès (parfois transcrit \"dé\")"
 }

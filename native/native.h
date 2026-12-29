@@ -6,9 +6,6 @@ enum { BANDS = 11 };
 void audio_bands(float out[BANDS]);
 
 void overlay_make(void);
-NSView *overlay_view(void);
-/// Draws one frame at `t` seconds. The display calls it; the preview tool drives it by hand.
-void overlay_frame(double t);
 
 NSString *words_path(void);
 void dictionary_open(void);

@@ -3,24 +3,37 @@
 
 NSString *words_path(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Dicte/mots.txt"]; }
 
-@interface Dictionary : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate>
+@interface Dictionary : NSObject <NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSWindowDelegate>
 @end
 @implementation Dictionary {
     NSWindow *window;
     NSTableView *table;
     NSMutableArray<NSMutableArray<NSString *> *> *rows;
+    NSString *known; // the file as last read or written
 }
 
 static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 
-- (void)load {
+// Shows the file again if it changed elsewhere. A file that cannot be read is never shown as empty: the next edit would erase it.
+- (BOOL)load {
+    NSError *e = nil;
+    NSString *text = [NSString stringWithContentsOfFile:words_path() encoding:NSUTF8StringEncoding error:&e];
+    if (!text && [e.domain isEqual:NSCocoaErrorDomain] && e.code == NSFileReadNoSuchFileError) text = @"";
+    if (!text) {
+        [window close];
+        [NSApp presentError:e];
+        return NO;
+    }
+    if ([text isEqual:known]) return YES;
+    known = text;
     rows = [NSMutableArray new];
-    NSString *text = [NSString stringWithContentsOfFile:words_path() encoding:NSUTF8StringEncoding error:nil] ?: @"";
     for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
         NSRange eq = [line rangeOfString:@"="];
         NSString *name = trim(eq.length ? [line substringToIndex:eq.location] : line), *heard = eq.length ? trim([line substringFromIndex:NSMaxRange(eq)]) : @"";
         if (name.length) [rows addObject:[@[ name, heard ] mutableCopy]];
     }
+    [table reloadData];
+    return YES;
 }
 - (void)save {
     NSMutableString *out = [NSMutableString new];
@@ -32,6 +45,11 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
     }
     NSError *e = nil;
     if (![out writeToFile:words_path() atomically:YES encoding:NSUTF8StringEncoding error:&e]) [NSApp presentError:e];
+    else known = out;
+}
+- (BOOL)editing { return [window.firstResponder isKindOfClass:NSText.class]; }
+- (void)windowDidBecomeKey:(NSNotification *)n {
+    if (!self.editing) [self load];
 }
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)rows.count; }
@@ -57,6 +75,8 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
     cell.textField.stringValue = rows[(NSUInteger)r][(NSUInteger)c.identifier.integerValue];
     return cell;
 }
+// Closing the window or quitting does not end editing, so every change is saved.
+- (void)controlTextDidChange:(NSNotification *)n { [self controlTextDidEndEditing:n]; }
 - (void)controlTextDidEndEditing:(NSNotification *)n {
     NSTextField *f = n.object;
     NSInteger r = [table rowForView:f], c = [table columnForView:f];
@@ -67,6 +87,9 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
     [self save];
 }
 - (void)change:(NSSegmentedControl *)s {
+    // Tab moves the cursor to another row without selecting it.
+    NSInteger current = self.editing ? [table rowForView:(NSView *)window.firstResponder] : -1;
+    if (current < 0) current = table.selectedRow;
     [window makeFirstResponder:nil]; // commits a cell being edited
     if (s.selectedSegment == 0) {
         [rows addObject:[@[ @"", @"" ] mutableCopy]];
@@ -75,19 +98,20 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
         [table selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)r] byExtendingSelection:NO];
         [table scrollRowToVisible:r];
         [table editColumn:0 row:r withEvent:nil select:YES];
-    } else if (table.selectedRow >= 0) {
-        [rows removeObjectAtIndex:(NSUInteger)table.selectedRow];
+    } else if (current >= 0) {
+        [rows removeObjectAtIndex:(NSUInteger)current];
         [table reloadData];
         [self save];
     }
 }
 
-- (NSWindow *)open {
+- (void)open {
     if (!window) {
         window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 460, 360)
                                              styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable backing:NSBackingStoreBuffered defer:NO];
         window.title = @"Dictionnaire";
         window.releasedWhenClosed = NO;
+        window.delegate = self;
         window.minSize = NSMakeSize(360, 240);
         NSView *v = window.contentView;
         NSTextField *help = [NSTextField wrappingLabelWithString:@"Ajoute tes noms propres et tes mots techniques. À droite, note ce que Dicte écrit à la place, séparé par des virgules."];
@@ -121,15 +145,14 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
         [v addSubview:s];
         [window center];
     }
-    [self load];
-    [table reloadData];
-    return window;
+    if (![self load]) return;
+    [window makeKeyAndOrderFront:nil];
+    [NSApp activate];
 }
 @end
 
 static Dictionary *dictionary;
 void dictionary_open(void) {
     if (!dictionary) dictionary = [Dictionary new];
-    [[dictionary open] makeKeyAndOrderFront:nil];
-    [NSApp activate];
+    [dictionary open];
 }
