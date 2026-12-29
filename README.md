@@ -21,7 +21,7 @@ Hold ⌃⌥, speak, release: your words are pasted right at the caret in the app
 - **Personal phonetic dictionary:** map proper nouns and technical terms (`Anouk = Anouka, Anouque`) locally and send only up to 10 phonetically matching candidates when cleanup runs.
 - **Flexible shortcuts & hands-free:** customize the shortcut (modifiers, `fn`, function keys, or chords), hold-to-talk, single-tap or double-tap hands-free, and two minimal pill waves (*Silk* and *Dots*, rendered on ping-pong `IOSurface` buffers).
 
-> **Note:** the app interface and cleanup prompt are currently written in French (while supporting bilingual French/English technical dictation).
+> **Note:** the app interface is currently in French. Cleanup supports bilingual French/English technical dictation.
 
 ## Performance
 
