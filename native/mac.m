@@ -579,13 +579,12 @@ static void load_model_async(NSString *path, NSDictionary *meta, bool initial) {
         }
         bool loaded = stt != NULL;
         dispatch_async(dispatch_get_main_queue(), ^{
-            bool changed = (loaded != model_ready_flag) || !model_seen_flag;
             model_ready_flag = loaded;
             model_seen_flag = true;
             model_reloading_flag = false;
             model_failed_meta = loaded ? nil : meta;
             status_refresh();
-            if (changed) settings_refresh();
+            settings_refresh();
             if (initial && ui_running) welcome_open_if_needed();
         });
         if (initial || loaded) post(EV_READY, loaded);
@@ -598,6 +597,7 @@ void model_retry_load(void) {
     if (!meta || [meta isEqual:model_failed_meta]) return;
     model_reloading_flag = true;
     status_refresh();
+    settings_refresh();
     load_model_async(model_file_path, meta, false);
 }
 

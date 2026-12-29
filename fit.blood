@@ -93,11 +93,11 @@ fn has_newline(s: str) -> bool {
 }
 
 /// Decides whether the last `"` or `` ` `` on the current line opens a span.
-/// Uses exact parity whenever the whole current line fits inside the 32-unit AX caret window,
-/// and falls back to the scalar immediately before the delimiter when the line may be truncated.
-fn is_open_sym(s: str, delim: u32) -> bool {
+/// Uses exact parity whenever the whole current line fits inside the AX caret window,
+/// and falls back to the scalar immediately before the delimiter when `truncated` is true.
+fn is_open_sym(s: str, delim: u32, truncated: bool) -> bool {
     let line = current_line(s)
-    if has_newline(s) || utf16_len(s) < 32 {
+    if !truncated {
         let count: u64 = 0
         for c in line.chars() { if c == delim { count += 1 } }
         return count % 2 == 1
@@ -106,12 +106,12 @@ fn is_open_sym(s: str, delim: u32) -> bool {
     if !sp.found { return false }
     match sp.prev {
         .None => true
-        .Some(p) => is_space(p) || p == '(' || p == '[' || p == '{' || p == '=' || p == '\'' || p == 0x2019
+        .Some(p) => is_space(p) || p == '(' || p == '[' || p == '{' || p == '=' || p == ':' || p == '\'' || p == 0x2019
     }
 }
 
 /// True when `s` ends with a delimiter or prefix glyph that must glue directly to a following word.
-fn ends_no_space(s: str) -> bool {
+fn ends_no_space(s: str, truncated: bool) -> bool {
     let prev: Option<u32> = .None
     let last: Option<u32> = .None
     for c in s.chars() {
@@ -121,7 +121,7 @@ fn ends_no_space(s: str) -> bool {
     match last {
         .None => true
         .Some(b) => {
-            if b == '"' || b == '`' { return is_open_sym(s, b) }
+            if b == '"' || b == '`' { return is_open_sym(s, b, truncated) }
             if b == '$' || b == '#' {
                 return match prev {
                     .None => true
@@ -277,11 +277,11 @@ fn is_line_prefix(before: str, kind: AppKind) -> bool {
     false
 }
 
-fn is_mid_sentence(before: str, kind: AppKind) -> bool {
+fn is_mid_sentence(before: str, truncated: bool, kind: AppKind) -> bool {
     if is_line_prefix(before, kind) { return false }
     if last_non_hspace(before) is .Some(c) {
         if c == '"' {
-            if is_open_sym(before, '"') { return false }
+            if is_open_sym(before, '"', truncated) { return false }
             let sp = prev_before_last_sym(before, '"')
             if sp.prev is .Some(p) { if is_quote_sentence_end(p) { return false } }
             return true
@@ -309,13 +309,13 @@ fn is_short_single_phrase(s: str) -> bool {
     true
 }
 
-fn inside_delim(before: str, after: str) -> bool {
+fn inside_delim(before: str, after: str, truncated: bool) -> bool {
     let open = if last_non_hspace(before) is .Some(c) {
-        if c == '"' || c == '`' { is_open_sym(before, c) }
+        if c == '"' || c == '`' { is_open_sym(before, c, truncated) }
         else { c == '(' || c == '[' || c == 0x00AB || c == 0x201C }
     } else { false }
     let close = if first_non_hspace(after) is .Some(c) {
-        if c == '"' || c == '`' { is_open_sym(before, c) }
+        if c == '"' || c == '`' { is_open_sym(before, c, truncated) }
         else { c == ')' || c == ']' || c == 0x00BB || c == 0x201D }
     } else { false }
     open || close
@@ -325,14 +325,14 @@ fn continues_after(after: str) -> bool {
     if first_non_hspace(after) is .Some(c) { c != '\n' && c != '\r' && !is_upper_scalar(c) } else { false }
 }
 
-fn should_drop_period(before: str, after: str, app_kind: AppKind, s: str) -> bool {
+fn should_drop_period(before: str, after: str, truncated: bool, app_kind: AppKind, s: str) -> bool {
     if s.len() <= 1 || !s.ends_with(".") || s.ends_with("..") { return false }
     if last_scalar(s[0..s.len() - 1]) is .Some(prev) {
         if is_space(prev) || prev == '/' || prev == '\\' { return false }
     }
     match app_kind {
         .Search | .Terminal => is_single_sentence(s)
-        .Prose | .Code => is_short_single_phrase(s) && (inside_delim(before, after) || continues_after(after))
+        .Prose | .Code => is_short_single_phrase(s) && (inside_delim(before, after, truncated) || continues_after(after))
     }
 }
 
@@ -359,17 +359,19 @@ fn normalize_dev_typography(s: str) -> str {
 pub fn stitch(before: str, after: str, kind: AppKind, user_names: [aius.names.Name], text: str) -> str {
     let t = text.trim().clone()
     if t.is_empty() { return "" }
+    // Decide truncation on raw `before` (>=31 allows one dropped edge surrogate from the 32-unit AX window).
+    let truncated = !has_newline(before) && utf16_len(before) >= 31
     let bef = strip_zero_width(before)
     let aft = strip_zero_width(after)
     if kind == .Terminal || kind == .Code { t = normalize_dev_typography(t) }
-    if should_drop_period(bef, aft, kind, t) { t = t[0..t.len() - 1].clone() }
-    if is_mid_sentence(bef, kind) && !keep_capital(t, user_names) { t = lower_first(t) }
+    if should_drop_period(bef, aft, truncated, kind, t) { t = t[0..t.len() - 1].clone() }
+    if is_mid_sentence(bef, truncated, kind) && !keep_capital(t, user_names) { t = lower_first(t) }
     let need_lead = if !bef.is_empty() {
         let starts_punct = if first_scalar(t) is .Some(fc) { fc == ',' || fc == '.' || fc == ')' || fc == ']' || fc == '}' } else { false }
-        !ends_no_space(bef) && !starts_punct
+        !ends_no_space(bef, truncated) && !starts_punct
     } else { false }
     let need_trail = if first_scalar(aft) is .Some(a) {
-        is_word_scalar(a) && !ends_no_space(t)
+        is_word_scalar(a) && !ends_no_space(t, false)
     } else { false }
     if !need_lead && !need_trail { return t }
     let out = ""
@@ -506,4 +508,8 @@ test "shell path arguments, glue chars, symmetric quotes, prompts, and zero-widt
     assert stitch("\u{200B}", "\u{FEFF}", .Prose, none, "Bonjour.") == "Bonjour."
     // S6: universal brand preserved; personal names rely on user dictionary.
     assert stitch("Je travaille avec ", "", .Prose, none, "Microsoft.") == "Microsoft."
+    // S12: truncation uses raw `before` (>=31 UTF-16 units) before stripping zero-width chars.
+    assert stitch("\u{200B}viendrai demain matin avec toi\"", "", .Prose, none, "Et il part.") == " et il part."
+    // S13: single-line JSON `:"` on a 32-unit truncated window stays an opening quote.
+    assert stitch("{\"name\":\"foobar\",\"description\":\"", "", .Code, none, "Hello.") == "Hello"
 }

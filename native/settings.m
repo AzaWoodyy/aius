@@ -689,6 +689,39 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
     mic_help.stringValue = chosen == 0 ? @"Évite Bluetooth HFP automatiquement" : @"Micro choisi pour chaque dictée";
 }
 
+- (void)refresh_missing {
+    if (current != PAGE_GENERAL || !missing) return;
+    BOOL mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
+    BOOL keys = AXIsProcessTrusted();
+    BOOL mod_loading = model_is_loading();
+    BOOL mod = model_is_ready();
+    status_refresh();
+    missing.hidden = mic && keys && mod;
+    if (!keys) {
+        missing_title.stringValue = @"Il manque une autorisation";
+        missing_what.stringValue = @"Accessibilité, pour le raccourci et le collage";
+        missing_btn.title = @"Autoriser";
+        missing_btn.hidden = NO;
+    } else if (!mic) {
+        missing_title.stringValue = @"Il manque une autorisation";
+        missing_what.stringValue = @"Micro, pour t’entendre";
+        missing_btn.title = @"Autoriser";
+        missing_btn.hidden = NO;
+    } else if (mod_loading) {
+        missing_title.stringValue = @"Chargement du modèle vocal…";
+        missing_what.stringValue = @"Prêt dans un instant";
+        missing_btn.hidden = YES;
+    } else {
+        BOOL bad_file = model_file_bytes() > 0;
+        missing_title.stringValue = bad_file ? @"Modèle vocal illisible" : @"Modèle vocal absent";
+        missing_what.stringValue = bad_file ? @"Remplace model.gguf dans Application Support/Aius" : @"Place model.gguf dans Application Support/Aius";
+        missing_btn.title = @"Ouvrir le dossier";
+        missing_btn.hidden = NO;
+    }
+    missing_btn.frameSize = missing_btn.intrinsicContentSize;
+    missing_btn.frameOrigin = NSMakePoint(INNER - 16 - missing_btn.frame.size.width, 8);
+}
+
 /// Shows what is true now: files and permissions change outside this window.
 - (void)refresh {
     if (current == PAGE_GENERAL) {
@@ -710,35 +743,7 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
         SMAppServiceStatus s = SMAppService.mainAppService.status;
         login.state = s == SMAppServiceStatusEnabled;
         login_help.stringValue = s == SMAppServiceStatusRequiresApproval ? @"À autoriser dans Réglages Système, Ouverture" : @"Prêt dès que tu ouvres ta session";
-        BOOL mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
-        BOOL keys = AXIsProcessTrusted();
-        BOOL mod_loading = model_is_loading();
-        BOOL mod = model_is_ready();
-        status_refresh();
-        missing.hidden = mic && keys && (mod || mod_loading);
-        if (!keys) {
-            missing_title.stringValue = @"Il manque une autorisation";
-            missing_what.stringValue = @"Accessibilité, pour le raccourci et le collage";
-            missing_btn.title = @"Autoriser";
-            missing_btn.hidden = NO;
-        } else if (!mic) {
-            missing_title.stringValue = @"Il manque une autorisation";
-            missing_what.stringValue = @"Micro, pour t’entendre";
-            missing_btn.title = @"Autoriser";
-            missing_btn.hidden = NO;
-        } else if (mod_loading) {
-            missing_title.stringValue = @"Chargement du modèle vocal…";
-            missing_what.stringValue = @"Prêt dans un instant";
-            missing_btn.hidden = YES;
-        } else {
-            BOOL bad_file = model_file_bytes() > 0;
-            missing_title.stringValue = bad_file ? @"Modèle vocal illisible" : @"Modèle vocal absent";
-            missing_what.stringValue = bad_file ? @"Remplace model.gguf dans Application Support/Aius" : @"Place model.gguf dans Application Support/Aius";
-            missing_btn.title = @"Ouvrir le dossier";
-            missing_btn.hidden = NO;
-        }
-        missing_btn.frameSize = missing_btn.intrinsicContentSize;
-        missing_btn.frameOrigin = NSMakePoint(INNER - 16 - missing_btn.frame.size.width, 8);
+        [self refresh_missing];
     } else if (current == PAGE_DICTIONARY) {
         NSError *e = nil;
         words = words_read(&e);
@@ -1229,6 +1234,10 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
     [window makeKeyAndOrderFront:nil];
     [NSApp activate];
 }
+- (void)refresh_live {
+    if (current == PAGE_GENERAL && caps.recording) [self refresh_missing];
+    else [self refresh];
+}
 @end
 
 static Settings *settings;
@@ -1237,7 +1246,7 @@ void settings_open(NSInteger n) {
     [settings open:n];
 }
 void settings_refresh(void) {
-    if (settings) [settings refresh];
+    if (settings) [settings refresh_live];
 }
 
 // ---- first-run Welcome window (shown only when a prerequisite is missing) ----

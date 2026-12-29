@@ -13,10 +13,11 @@ static bool cl=true; bool cleanup_on(void){return cl;} void cleanup_set(bool b){
 static NSMutableSet*ks; bool key_known(NSString*s){return [ks containsObject:s];}
 void status_refresh(void){}
 void status_set_overlay(uint32_t s){(void)s;}
-static bool mod_ok=true, mod_loading=false; bool model_is_ready(void){return mod_ok;}
+static bool mod_ok=true, mod_loading=false; static uint64_t mod_bytes=503000000ULL;
+bool model_is_ready(void){return mod_ok;}
 bool model_is_loading(void){return mod_loading;}
 void model_retry_load(void){}
-uint64_t model_file_bytes(void){return mod_ok?503000000ULL:0;}
+uint64_t model_file_bytes(void){return mod_bytes;}
 static int cerebras_ms=218;
 NSDictionary<NSString*,NSNumber*>*provider_health(NSString*s){return [s isEqual:@"cerebras"]?@{@"ok":@YES,@"status":@200,@"ms":@(cerebras_ms),@"seen":@YES}:nil;}
 static NSString*pref_mic=@"";
@@ -185,5 +186,10 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  welcome_open();NSWindow*WW=[welcome valueForKey:@"window"];run(.2);
  {NSView*v=WW.contentView.superview;NSBitmapImageRep*b=[v bitmapImageRepForCachingDisplayInRect:v.bounds];[v cacheDisplayInRect:v.bounds toBitmapImageRep:b];[[b representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[NSString stringWithFormat:@"%s/bienvenue.png",out] atomically:YES];}
  ck("welcome window renders title, prereqs, and sandbox",WW!=nil&&[WW.title isEqual:@"Bienvenue dans Aius"]);
+ // S15: settings_refresh updates missing model status even during shortcut recording without cancelling it.
+ {Knob*ch2=btn(@"Changer le raccourci");[ch2 performClick:nil];
+  mod_ok=false;mod_bytes=128;settings_refresh();
+  ck("settings_refresh updates model status without cancelling shortcut recording",((Caps*)[settings valueForKey:@"caps"]).recording&&[((NSTextField*)[settings valueForKey:@"missing_title"]).stringValue containsString:@"illisible"]);
+  mod_ok=true;mod_bytes=503000000ULL;[ch2 performClick:nil];}
  [WW close];run(.1);
  [NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];printf("%d failed\n",bad);return bad;}}
