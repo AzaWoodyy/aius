@@ -1,4 +1,5 @@
 // The pill at the bottom of the screen: a wave that follows the voice, then takes colour while the text is cleaned.
+#import <ApplicationServices/ApplicationServices.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <simd/simd.h>
@@ -190,6 +191,70 @@ static void leave(double seconds, double delay, uint64_t mine, const uint64_t *t
     });
 }
 
+NSInteger overlay_pick_screen(const NSRect *frames, NSInteger count, bool has_ax, CGRect ax_win, NSPoint mouse) {
+    if (count <= 0) return -1;
+    if (has_ax && ax_win.size.width > 0 && ax_win.size.height > 0) {
+        NSRect win = NSMakeRect(ax_win.origin.x, frames[0].size.height - ax_win.origin.y - ax_win.size.height, ax_win.size.width, ax_win.size.height);
+        NSInteger best = -1;
+        CGFloat best_area = 0;
+        for (NSInteger i = 0; i < count; i++) {
+            NSRect inter = NSIntersectionRect(win, frames[i]);
+            CGFloat area = inter.size.width * inter.size.height;
+            if (area > best_area) { best_area = area; best = i; }
+        }
+        if (best >= 0) return best;
+    }
+    for (NSInteger i = 0; i < count; i++) {
+        if (NSPointInRect(mouse, frames[i])) return i;
+    }
+    return 0;
+}
+
+static bool front_window_rect(CGRect *out) {
+    if (!AXIsProcessTrusted()) return false;
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    if (!front) return false;
+    AXUIElementRef app = AXUIElementCreateApplication(front.processIdentifier);
+    AXUIElementSetMessagingTimeout(app, 0.05f);
+    CFTypeRef win = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &win) != kAXErrorSuccess || !win) {
+        AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute, &win);
+    }
+    CFRelease(app);
+    if (!win) return false;
+    AXUIElementSetMessagingTimeout((AXUIElementRef)win, 0.05f);
+    CFTypeRef pos_ref = NULL, size_ref = NULL;
+    CGPoint pos = CGPointZero;
+    CGSize size = CGSizeZero;
+    bool ok = AXUIElementCopyAttributeValue((AXUIElementRef)win, kAXPositionAttribute, &pos_ref) == kAXErrorSuccess && pos_ref &&
+        CFGetTypeID(pos_ref) == AXValueGetTypeID() &&
+        AXUIElementCopyAttributeValue((AXUIElementRef)win, kAXSizeAttribute, &size_ref) == kAXErrorSuccess && size_ref &&
+        CFGetTypeID(size_ref) == AXValueGetTypeID() &&
+        AXValueGetValue((AXValueRef)pos_ref, kAXValueCGPointType, &pos) &&
+        AXValueGetValue((AXValueRef)size_ref, kAXValueCGSizeType, &size);
+    if (pos_ref) CFRelease(pos_ref);
+    if (size_ref) CFRelease(size_ref);
+    CFRelease(win);
+    if (ok) *out = CGRectMake(pos.x, pos.y, size.width, size.height);
+    return ok;
+}
+
+static NSScreen *active_screen(void) {
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (!screens.count) return NSScreen.mainScreen;
+    if (screens.count == 1) return screens[0];
+    if (NSApp.keyWindow.screen) return NSApp.keyWindow.screen;
+    NSInteger n = (NSInteger)screens.count;
+    NSRect *frames = malloc((size_t)n * sizeof(NSRect));
+    if (!frames) return NSScreen.mainScreen ?: screens[0];
+    for (NSInteger i = 0; i < n; i++) frames[i] = screens[(NSUInteger)i].frame;
+    CGRect ax_win = CGRectZero;
+    bool has_ax = front_window_rect(&ax_win);
+    NSInteger idx = overlay_pick_screen(frames, n, has_ax, ax_win, NSEvent.mouseLocation);
+    free(frames);
+    return idx >= 0 && idx < n ? screens[(NSUInteger)idx] : screens[0];
+}
+
 // 0 hidden, 1 listening, 2 cleaning, 3 microphone refused, 4 text pasted, 5 model missing, 6 loading.
 void mac_overlay(uint32_t next) {
     static uint64_t turn;
@@ -220,7 +285,7 @@ void mac_overlay(uint32_t next) {
         scope_restart();
         last = CACurrentMediaTime();
     }
-    NSRect s = NSScreen.mainScreen.visibleFrame;
+    NSRect s = active_screen().visibleFrame;
     [pill setFrameOrigin:NSMakePoint(NSMidX(s) - WIDTH / 2, NSMinY(s) + 24)];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0; pill.animator.alphaValue = 1; }];
     if (!notice) overlay_frame(CACurrentMediaTime());

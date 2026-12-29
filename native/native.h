@@ -16,6 +16,8 @@ bool overlay_dots(void);
 void overlay_set_dots(bool dots);
 /// A still of each style.
 NSImage *overlay_preview(bool dots);
+/// Picks the screen index for the pill from the focused AX window rect (top-left origin) or mouse point (bottom-left origin).
+NSInteger overlay_pick_screen(const NSRect *frames, NSInteger count, bool has_ax, CGRect ax_win, NSPoint mouse);
 
 /// Starts watching the shortcut. Called again until Accessibility is granted.
 void shortcut_try(void);
