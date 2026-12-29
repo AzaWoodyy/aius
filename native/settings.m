@@ -61,7 +61,7 @@ static NSArray<NSDictionary *> *history_read(void) {
         const char *stop = memchr(p, '\n', (size_t)(end - p)) ?: end;
         NSDictionary *one = stop > p ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:(void *)p length:(NSUInteger)(stop - p) freeWhenDone:NO] options:0 error:nil] : nil;
         if ([one isKindOfClass:NSDictionary.class] && [one[@"clean"] isKindOfClass:NSString.class]) [out addObject:one];
-        p = stop + 1;
+        p = stop < end ? stop + 1 : end;
     }
     return out.reverseObjectEnumerator.allObjects;
 }
@@ -73,7 +73,8 @@ static NSString *when(NSDictionary *one) {
         if (minutes < 1) [parts addObject:@"À l’instant"];
         else if (minutes < 60) [parts addObject:[NSString stringWithFormat:@"Il y a %ld min", (long)minutes]];
         else {
-            NSDateFormatter *f = [NSDateFormatter new];
+            static NSDateFormatter *f;
+            if (!f) f = [NSDateFormatter new];
             f.locale = [NSLocale localeWithLocaleIdentifier:@"fr_FR"];
             f.doesRelativeDateFormatting = YES;
             f.dateStyle = NSDateFormatterMediumStyle;
@@ -173,7 +174,6 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     caps = [[Caps alloc] initWithFrame:NSMakeRect(0, 0, 190, 32)];
     caps.accessibilityLabel = @"Raccourci";
     change = [self knob:@"Changer" look:LOOK_PUSH action:@selector(change)];
-    change.accessibilityLabel = @"Changer le raccourci";
     shortcut_help = [self row:c at:0 height:56 title:@"Raccourci" help:@"" right:beside(@[ caps, change ], 12)];
     hold = [self knob:@"Maintenir pour parler" look:LOOK_SWITCH action:@selector(hold)];
     [self row:c at:56 height:56 title:@"Maintenir pour parler" help:@"Parle touches enfoncées, relâche pour coller" right:hold];
@@ -197,6 +197,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
         Knob *k = [Knob knob:i ? @"Points" : @"Soie" look:LOOK_WAVE target:self action:@selector(wave:)];
         k.tag = i;
         k.image = overlay_preview(i);
+        k.accessibilityLabel = [@"Vague : " stringByAppendingString:k.title];
         k.frame = NSMakeRect(EDGE + i * (INNER / 2 + 6), 350, INNER / 2 - 6, 90);
         [page addSubview:k];
         [w addObject:k];
@@ -281,7 +282,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
         BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);
         NSView *right;
         if (mine) {
-            key = [Well well:NSMakeRect(0, 0, 210, 34) hint:@"Colle ta clé" secret:YES target:self action:@selector(save_key)];
+            key = [Well well:NSMakeRect(0, 0, 185, 34) hint:@"Colle ta clé" secret:YES target:self action:@selector(save_key)];
             key.field.delegate = self;
             key.field.enabled = !checking;
             Knob *save = [self knob:checking ? @"Vérification…" : @"Enregistrer" look:LOOK_CHROME action:@selector(save_key)];
@@ -316,6 +317,8 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     if (n != PAGE_CLEANUP) entering = key_trouble = nil;
     [window makeFirstResponder:nil];
     current = n;
+    Pane *old = page; // the control that asked for this may still be running
+    dispatch_async(dispatch_get_main_queue(), ^{ (void)old; });
     [page removeFromSuperview];
     page = [[Pane alloc] initWithFrame:NSMakeRect(0, 0, WIDE, TALL)];
     table = nil;
@@ -334,10 +337,14 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
 /// Shows what is true now: files and permissions change outside this window.
 - (void)refresh {
     if (current == PAGE_GENERAL) {
-        shortcut_record_stop(); // any other control ends the recording
+        if (caps.recording) { // any other control ends the recording
+            shortcut_record_stop();
+            shortcut_help.stringValue = @"";
+        }
         caps.recording = NO;
         caps.keys = shortcut_caps();
         change.title = @"Changer";
+        change.accessibilityLabel = @"Changer le raccourci";
         if (!shortcut_help.stringValue.length) shortcut_help.stringValue = @"Une ou plusieurs touches";
         hold.state = shortcut_hold();
         NSInteger n = shortcut_taps();
@@ -369,10 +376,10 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
 
 // ---- general ----
 - (void)change {
-    if (caps.recording) { shortcut_record_stop(); [self refresh]; return; }
+    if (caps.recording) { [self refresh]; return; }
     caps.recording = YES;
     caps.keys = @[];
-    change.title = @"Annuler";
+    change.title = change.accessibilityLabel = @"Annuler";
     shortcut_help.stringValue = @"Échap pour garder l’ancien";
     __weak Settings *me = self;
     shortcut_record(^(NSArray *keys) { me.shown = keys; }, ^{ me.shown = nil; }, ^(NSString *why) { [me refused:why]; });
@@ -385,8 +392,9 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
 - (void)refused:(NSString *)why {
     caps.keys = @[];
     shortcut_help.stringValue = why;
-    NSAccessibilityPostNotificationWithUserInfo(window, NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey : why});
+    [self announce:why];
 }
+- (void)announce:(NSString *)s { NSAccessibilityPostNotificationWithUserInfo(window, NSAccessibilityAnnouncementRequestedNotification, @{NSAccessibilityAnnouncementKey : s}); }
 - (void)hold { shortcut_set_hold(hold.state); [self refresh]; }
 - (void)taps:(Knob *)k { shortcut_set_taps(k.tag); [self refresh]; }
 - (void)wave:(Knob *)k { overlay_set_dots(k.tag == 1); [self refresh]; }
@@ -395,7 +403,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     BOOL on = login.state, done = on ? [SMAppService.mainAppService registerAndReturnError:&e] : [SMAppService.mainAppService unregisterAndReturnError:&e];
     if (SMAppService.mainAppService.status == SMAppServiceStatusRequiresApproval) [SMAppService openSystemSettingsLoginItems];
     [self refresh];
-    if (!done && SMAppService.mainAppService.status != SMAppServiceStatusRequiresApproval) login_help.stringValue = e.localizedDescription;
+    if (!done && SMAppService.mainAppService.status != SMAppServiceStatusRequiresApproval) login_help.stringValue = e.localizedDescription ?: @"macOS a refusé";
 }
 - (void)authorize {
     NSString *what = AXIsProcessTrusted() ? @"Privacy_Microphone" : @"Privacy_Accessibility";
@@ -482,6 +490,7 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:found[(NSUInteger)r][@"clean"] forType:NSPasteboardTypeString];
     k.title = @"Copié";
+    [self announce:k.title];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ k.title = @"Copier"; });
 }
 - (void)erase {
@@ -598,8 +607,7 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
 - (void)windowDidBecomeKey:(NSNotification *)n { [self refresh]; }
 - (void)windowDidResignKey:(NSNotification *)n {
     if (current != PAGE_GENERAL || !caps.recording) return;
-    shortcut_record_stop();
-    self.shown = nil;
+    [self refresh];
 }
 
 - (void)open:(NSInteger)n {

@@ -114,7 +114,6 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
     k.action = action;
     k.bordered = NO;
     [k setButtonType:look == LOOK_SWITCH ? NSButtonTypeSwitch : look >= LOOK_SEGMENT ? NSButtonTypeRadio : NSButtonTypeMomentaryPushIn];
-    k.accessibilityLabel = title;
     return k;
 }
 + (id)defaultAnimationForKey:(NSAnimatablePropertyKey)key { return [key isEqual:@"slide"] ? [CABasicAnimation animation] : [super defaultAnimationForKey:key]; }
@@ -126,12 +125,14 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
 }
 // A click on the switch moves it. State set by code is there at once.
 - (BOOL)sendAction:(SEL)a to:(id)t {
-    if (self.look == LOOK_SWITCH && self.window.visible && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion) {
-        self.slide = !self.state;
-        CGFloat to = self.state;
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0.14; self.animator.slide = to; }];
-    }
-    return [super sendAction:a to:t];
+    CGFloat from = !self.state;
+    BOOL sent = [super sendAction:a to:t]; // which may put the switch back
+    if (self.look != LOOK_SWITCH) return sent;
+    CGFloat to = self.state;
+    bool move = to != from && self.window.visible && !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
+    self.slide = move ? from : to;
+    if (move) [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0.14; self.animator.slide = to; }];
+    return sent;
 }
 - (NSSize)intrinsicContentSize {
     CGFloat w = [self.title sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}].width;

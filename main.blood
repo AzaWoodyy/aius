@@ -227,9 +227,12 @@ fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
     a.idle(PASTED)
 }
 
+/// No second tap came in time.
+fn App.tap_expired(a: App) -> bool needs { Mac } { a.tapped > 0 && Mac.now() - a.tapped > press.DOUBLE_MS }
+
 /// While the user speaks: transcribe each phrase that ended in a pause.
 fn App.listen(mut a: App) needs { Mac } {
-    if a.tapped > 0 && Mac.now() - a.tapped > press.DOUBLE_MS {
+    if a.tap_expired() {
         a.idle(HIDDEN)
         return
     }
@@ -244,10 +247,11 @@ fn App.listen(mut a: App) needs { Mac } {
 
 fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
     if kind == PRESS {
+        if a.state == .Listening && a.tap_expired() { a.idle(HIDDEN) }
         if a.state == .Idle { a.start() } else if a.state == .Listening && a.tapped > 0 {
             a.tapped = 0
             a.hands_free = true
-            Mac.overlay(LISTENING)
+            if !mode().hold { Mac.overlay(LISTENING) } // otherwise it is up since the first tap
         } else if a.state == .Listening { a.finish() }
     } else if kind == RELEASE {
         if a.state != .Listening || a.hands_free { return }

@@ -118,6 +118,8 @@ static void (^on_done)(void);
 static void (^on_refused)(NSString *);
 static NSEventModifierFlags peak;
 static int peak_code;
+// Modifiers still down from before: nothing counts until they are all up.
+static bool stale;
 
 static NSString *key_name(NSEvent *e) {
     static const struct { int code; const char *name; } known[] = {{kVK_Space, "Espace"}, {kVK_Return, "↩"}, {kVK_Tab, "⇥"}, {kVK_Delete, "⌫"}, {kVK_ForwardDelete, "⌦"},
@@ -141,7 +143,7 @@ static void choose(Shortcut s, NSString *key) {
     NSString *why = problem(s, key);
     peak = 0;
     if (!why && !reserve(s)) why = @"Le système refuse ce raccourci";
-    if (why) { on_refused(why); return; }
+    if (why) { stale = s.key >= 0 && s.mods; on_refused(why); return; }
     current = s;
     name = key;
     [prefs() setObject:@{@"mods" : @(s.mods), @"touche" : @(s.key), @"cote" : @(s.side), @"nom" : key ?: @""} forKey:SHORTCUT];
@@ -157,6 +159,7 @@ static void record(NSEvent *e) {
         choose((Shortcut){f, e.keyCode, 0}, key_name(e));
         return;
     }
+    if (stale) { stale = f != 0; return; }
     if (f == 0 && e.keyCode == kVK_Function && e.modifierFlags & FN) f = FN;
     if (f & ~peak) {
         peak = (peak | f) & (f & FOUR ? FOUR : FN);
@@ -169,7 +172,9 @@ static void record(NSEvent *e) {
 }
 void shortcut_record(void (^shown)(NSArray<NSString *> *), void (^done)(void), void (^refused)(NSString *)) {
     load();
+    if (held) post(EV_CANCEL, 0); // its release will not be seen
     release();
+    stale = NSEvent.modifierFlags & FOUR;
     on_shown = shown;
     on_done = done;
     on_refused = refused;
