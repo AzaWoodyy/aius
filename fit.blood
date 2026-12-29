@@ -78,13 +78,35 @@ fn prev_before_last_sym(s: str, delim: u32) -> SymPrev {
     SymPrev { found, prev: last_prev }
 }
 
-/// Decides whether the last `"` or `` ` `` on the current line opens a span, immune to 32-char window truncation.
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+fn has_newline(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+/// Decides whether the last `"` or `` ` `` on the current line opens a span.
+/// Uses exact parity whenever the whole current line fits inside the 32-unit AX caret window,
+/// and falls back to the scalar immediately before the delimiter when the line may be truncated.
 fn is_open_sym(s: str, delim: u32) -> bool {
+    let line = current_line(s)
+    if has_newline(s) || utf16_len(s) < 32 {
+        let count: u64 = 0
+        for c in line.chars() { if c == delim { count += 1 } }
+        return count % 2 == 1
+    }
     let sp = prev_before_last_sym(s, delim)
     if !sp.found { return false }
     match sp.prev {
         .None => true
-        .Some(p) => is_space(p) || p == '(' || p == '[' || p == '{' || p == '=' || p == ':' || p == ',' || p == '/' || p == '-'
+        .Some(p) => is_space(p) || p == '(' || p == '[' || p == '{' || p == '=' || p == '\'' || p == 0x2019
     }
 }
 
@@ -452,11 +474,17 @@ test "shell path arguments, glue chars, symmetric quotes, prompts, and zero-widt
     assert stitch("peut-", "", .Prose, none, "Être.") == "être."
     assert stitch("$", "", .Terminal, none, "HOME") == "HOME"
     assert stitch("user_", "", .Code, none, "Id.") == "id."
-    // S3: symmetric quotes and backticks distinguish open vs closed even under 32-char truncation.
+    // S3 & S11: symmetric quotes and backticks use exact parity on untruncated lines and neighbor fallback at >=32 UTF-16 units.
     assert stitch("Utilise `foo` ", "", .Prose, none, "Dans le code.") == "dans le code."
     assert stitch("Il a dit \"oui\"", "", .Prose, none, "Et il part.") == " et il part."
-    assert stitch("viendrai demain matin avec toi\"", "", .Prose, none, "Et il part.") == " et il part."
-    assert stitch("nse que c'est vraiment bon\" et \"", "", .Prose, none, "Bonjour.") == "Bonjour"
+    assert stitch("je viendrai demain matin avec toi\"", "", .Prose, none, "Et il part.") == " et il part."
+    assert stitch("pense que c'est vraiment bon\" et \"", "", .Prose, none, "Bonjour.") == "Bonjour"
+    assert stitch("Il parle de l'\"", "\"", .Prose, none, "Avenir.") == "Avenir"
+    assert stitch("Regarde `src/`", "", .Prose, none, "Dans le dossier.") == " dans le dossier."
+    assert stitch("Il a dit \"Hello,\"", "", .Prose, none, "Et il part.") == " et il part."
+    assert stitch("\" oui \"", "", .Prose, none, "Et il part.") == " et il part."
+    assert stitch("et ensuite tu regardes bien `src/`", "", .Prose, none, "Dans le dossier.") == " dans le dossier."
+    assert stitch("pense que c'est vraiment bon\" et l'\"", "\"", .Prose, none, "Avenir.") == "Avenir"
     assert stitch("Il a dit \"", "\"", .Prose, none, "Bonjour.") == "Bonjour"
     assert stitch("Run `", "` now", .Prose, none, "Cargo test.") == "cargo test"
     assert stitch("Il a dit ", "demain", .Prose, none, "\"bonjour\"") == "\"bonjour\" "
