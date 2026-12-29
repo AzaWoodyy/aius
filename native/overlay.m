@@ -1,19 +1,25 @@
-// The pill at the bottom of the screen: bars that follow the voice, then a coloured wave while the text is cleaned.
+// The pill at the bottom of the screen: a wave that follows the voice, then takes colour while the text is cleaned.
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
+#include <simd/simd.h>
 #include "native.h"
+#include "scope.h"
 
-enum { HIDDEN, LISTENING, CLEANING, BLOCKED };
-enum { BARS = BANDS * 2 - 1 };
-static const CGFloat WIDTH = 152, HEIGHT = 36, BAR = 3, GAP = 3, REST = 3, TALL = 24;
+enum { HIDDEN, LISTENING, CLEANING, BLOCKED, PASTED };
+static const CGFloat WIDTH = 152, HEIGHT = 36;
+/// The wave is drawn larger than its model.
+static const float ZOOM = 1.35f;
 
 static NSPanel *pill;
 static NSTextField *label;
-static CALayer *bars[BARS];
-static CGFloat heights[BARS];
+static CALayer *plate, *canvas;
 static CADisplayLink *display;
 static uint32_t state;
-static double since;
+static double last;
+
+static NSString *const STYLE = @"vague";
+bool overlay_dots(void) { return [[NSUserDefaults.standardUserDefaults stringForKey:STYLE] isEqual:@"points"]; }
+void overlay_set_dots(bool dots) { [NSUserDefaults.standardUserDefaults setObject:dots ? @"points" : @"soie" forKey:STYLE]; }
 
 static void overlay_frame(double t);
 
@@ -35,17 +41,16 @@ void overlay_make(void) {
     pill.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
     NSView *v = pill.contentView;
     v.wantsLayer = YES;
-    v.layer.backgroundColor = [NSColor colorWithWhite:0.06 alpha:0.94].CGColor;
-    v.layer.cornerRadius = HEIGHT / 2;
-    v.layer.borderWidth = 1;
-    v.layer.borderColor = [NSColor colorWithWhite:1 alpha:0.12].CGColor;
-    CGFloat left = (WIDTH - (BARS * BAR + (BARS - 1) * GAP)) / 2;
-    for (int i = 0; i < BARS; i++) {
-        bars[i] = [CALayer layer];
-        bars[i].cornerRadius = BAR / 2;
-        bars[i].position = CGPointMake(left + i * (BAR + GAP) + BAR / 2, HEIGHT / 2);
-        [v.layer addSublayer:bars[i]];
-    }
+    plate = [CALayer layer];
+    plate.backgroundColor = [NSColor colorWithWhite:0.06 alpha:0.95].CGColor;
+    plate.cornerRadius = HEIGHT / 2;
+    plate.borderWidth = 1;
+    plate.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
+    plate.frame = v.bounds;
+    canvas = [CALayer layer];
+    canvas.frame = v.bounds;
+    [v.layer addSublayer:plate];
+    [v.layer addSublayer:canvas];
     label = [NSTextField labelWithString:@"Micro bloqué"];
     label.alignment = NSTextAlignmentCenter;
     label.frame = NSMakeRect(0, 9, WIDTH, 18);
@@ -58,68 +63,148 @@ void overlay_make(void) {
     [display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
 
-static void overlay_frame(double t) {
-    static double last;
-    // Speeds are per 60 Hz frame, so a 120 Hz screen moves the same.
-    double frames = fmin(4, fmax(0.25, (t - last) * 60));
-    last = t;
-    bool still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
-    float bands[BANDS] = {0};
-    float loud = 0;
-    if (state == LISTENING) {
-        audio_bands(bands);
-        for (int i = 0; i < BANDS; i++) loud += bands[i] / BANDS;
+// ---- drawing, straight into pixels: a curve is a height per column, so a glow is only a distance ----
+static float ramp(float a, float b, float x) {
+    float t = simd_clamp((x - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+static simd_float4 over(simd_float4 below, simd_float3 color, float alpha) { return simd_make_float4(color * alpha, alpha) + below * (1 - alpha); }
+/// Pearl while listening, then blue to pink, drifting along the wave.
+static simd_float3 tint(const ScopeView *w, float x, float light, bool still) {
+    float k = 0.5f + 0.5f * sinf((still ? 0 : w->clock * 4) - x * 0.055f);
+    simd_float3 pearl = {0.98f, 0.96f, 0.91f}, colour = {0.36f + 0.60f * k, 0.62f - 0.17f * k, 1.0f - 0.18f * k};
+    colour += (1 - colour) * (0.25f + 0.35f * light);
+    return pearl + (colour - pearl) * simd_clamp(w->cool, 0.0f, 1.0f);
+}
+
+static void draw_silk(const ScopeView *w, simd_float4 *px, int cols, int rows, float scale, bool still) {
+    for (int k = 1; k >= 0; k--) {
+        float y[SCOPE_SAMPLES], thick = k ? 0.75f : 1, strength = k ? 0.5f : 1;
+        // A short average removes corners that the dots never show.
+        for (int i = 0; i < SCOPE_SAMPLES; i++) {
+            float sum = 0, n = 0;
+            for (int d = -3; d <= 3; d++) {
+                if (i + d < 0 || i + d >= SCOPE_SAMPLES) continue;
+                sum += (4 - abs(d)) * w->y[k][i + d];
+                n += 4 - abs(d);
+            }
+            y[i] = sum / n * SCOPE_PITCH * ZOOM;
+        }
+        for (int c = 0; c < cols; c++) {
+            float x = ((c + 0.5f) - cols / 2.0f) / scale / ZOOM, at = (x / SCOPE_PITCH + (SCOPE_COLS - 1) / 2.0f) * 3;
+            if (at < 0 || at >= SCOPE_SAMPLES - 1) continue;
+            int i = (int)at;
+            float light = simd_min(1.0f, simd_mix(w->light[k][i], w->light[k][i + 1], at - i));
+            float alpha = strength * ramp(4, 30, w->width / 2 - fabsf(x)) * simd_min(1.0f, 0.45f + 0.75f * light) * (state == PASTED ? ramp(0, 0.05f, light) : 1);
+            if (alpha < 0.004f) continue;
+            float middle = simd_mix(y[i], y[i + 1], at - i), slope = (y[i + 1] - y[i]) * 3 / (SCOPE_PITCH * ZOOM), lean = 1 / sqrtf(1 + slope * slope);
+            simd_float3 color = tint(w, x, light, still);
+            for (int r = 0; r < rows; r++) {
+                float d = fabsf((rows / 2.0f - (r + 0.5f)) / scale - middle) * lean;
+                if (d > 11) continue;
+                float line = simd_clamp((thick - d) * scale + 0.5f, 0.0f, 1.0f), glow = 0.26f * expf(-d * d / 7) + 0.12f * expf(-d * d / 34);
+                px[r * cols + c] = over(px[r * cols + c], color, alpha * simd_max(line, glow));
+            }
+        }
     }
+}
+
+static void draw_dots(const ScopeView *w, simd_float4 *px, int cols, int rows, float scale, bool still) {
+    float pitch = SCOPE_PITCH * ZOOM * scale, half_w = w->width / 2;
+    for (int n = 0; n < SCOPE_ROWS * SCOPE_COLS; n++) {
+        float x = (n % SCOPE_COLS - (SCOPE_COLS - 1) / 2.0f) * SCOPE_PITCH, y = (n / SCOPE_COLS - (SCOPE_ROWS - 1) / 2.0f) * SCOPE_PITCH;
+        // Dots near the pill's edge fade, so its round ends stay clean.
+        float inside = fabsf(x) > half_w ? 0 : ramp(1.4f, 4.6f, 13 - hypotf(simd_max(0.0f, fabsf(x) - (half_w - 13)), y));
+        if (inside <= 0) continue;
+        float power = simd_max(1e-5f, w->power[n]), fresh = w->fresh[n];
+        float unlit = 0.07f * (1 - 0.7f * ramp(0.35f, 0.95f, fabsf(y) / 13)) * (0.5f + 0.5f * simd_max(w->live, w->cool)) * w->grid;
+        float alpha = (unlit + (0.96f - unlit) * powf(power, 0.9f * (1.4f - 0.4f * fresh))) * inside, halo = power > 0.05f ? 0.132f * power * power * inside : 0;
+        float radius = (0.25f + 0.17f * powf(power, 0.6f)) * (1 - 0.18f * (1 - fresh) * ramp(0.03f, 0.2f, power)) * pitch;
+        simd_float3 color = tint(w, x, power * power, still);
+        float cx = cols / 2.0f + x * ZOOM * scale, cy = rows / 2.0f + y * ZOOM * scale, reach = 2 * radius + 1;
+        for (int r = (int)simd_max(0.0f, cy - reach); r < simd_min((float)rows, cy + reach); r++)
+            for (int c = (int)simd_max(0.0f, cx - reach); c < simd_min((float)cols, cx + reach); c++) {
+                float d = hypotf(c + 0.5f - cx, r + 0.5f - cy);
+                float a = simd_max(alpha * simd_clamp(radius - d + 0.5f, 0.0f, 1.0f), halo * simd_clamp(2 * radius - d + 0.5f, 0.0f, 1.0f));
+                if (a > 0) px[r * cols + c] = over(px[r * cols + c], color, a);
+            }
+    }
+}
+
+static CGImageRef draw(const ScopeView *w, float scale, bool dots, bool still) CF_RETURNS_RETAINED {
+    int cols = (int)(WIDTH * scale), rows = (int)(HEIGHT * scale);
+    size_t count = (size_t)(cols * rows);
+    simd_float4 *px = calloc(count, sizeof *px);
+    (dots ? draw_dots : draw_silk)(w, px, cols, rows, scale, still);
+    NSMutableData *bytes = [NSMutableData dataWithLength:count * 4];
+    simd_uchar4 *out = bytes.mutableBytes;
+    for (size_t i = 0; i < count; i++) out[i] = simd_uchar(px[i] * 255 + 0.5f);
+    free(px);
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGDataProviderRef data = CGDataProviderCreateWithCFData((__bridge CFDataRef)bytes);
+    CGImageRef image = CGImageCreate((size_t)cols, (size_t)rows, 8, 32, (size_t)cols * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast, data, NULL, false, kCGRenderingIntentDefault);
+    CGDataProviderRelease(data);
+    CGColorSpaceRelease(space);
+    return image;
+}
+
+static void overlay_frame(double t) {
+    bool still = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion, dots = overlay_dots();
+    ScopeStage stage = state == LISTENING ? SCOPE_VOICE : state == PASTED ? SCOPE_DONE : SCOPE_WORK;
+    const ScopeView *w = scope_advance((float)(t - last), stage, state == LISTENING ? audio_loudness() : -120, dots, still);
+    last = t;
+    CGFloat scale = pill.backingScaleFactor, width = fmin(WIDTH, w->width * ZOOM);
     [CATransaction begin];
     CATransaction.disableActions = YES;
-    for (int i = 0; i < BARS; i++) {
-        int from_centre = abs(i - BARS / 2);
-        CGFloat goal, r = 1, g = 1, b = 1, alpha = 1;
-        if (state == LISTENING) {
-            // A voice has gaps between its harmonics. Neighbours and overall loudness fill them, so the bars read as one wave.
-            float near = bands[from_centre] * 0.5f + bands[abs(from_centre - 1)] * 0.25f + bands[from_centre + 1 < BANDS ? from_centre + 1 : from_centre] * 0.25f;
-            double bell = exp(-pow(from_centre / 6.5, 2));
-            goal = REST + (TALL - REST) * fmin(1, (0.65 * near + 0.9 * loud) * (0.25 + 0.95 * bell));
-            alpha = 0.55 + 0.45 * (heights[i] - REST) / (TALL - REST);
-        } else {
-            double phase = (t - since) * 9 - i * 0.5, wave = 0.5 + 0.5 * sin(phase);
-            goal = still ? 8 : REST + 13 * wave * wave;
-            // Blue to pink along the pill, drifting with the wave.
-            double k = 0.5 + 0.5 * sin(still ? i * 0.3 : (t - since) * 4 - i * 0.3);
-            r = 0.36 + 0.60 * k; g = 0.62 - 0.17 * k; b = 1.0 - 0.18 * k;
-            alpha = still ? 0.6 + 0.4 * sin((t - since) * 5) : 0.65 + 0.35 * wave;
-        }
-        // Fast up, slow down: a syllable is seen at once and does not flicker away.
-        double speed = goal > heights[i] ? 0.55 : 0.2;
-        heights[i] += (goal - heights[i]) * (1 - pow(1 - speed, frames));
-        bars[i].bounds = CGRectMake(0, 0, BAR, heights[i]);
-        bars[i].backgroundColor = [NSColor colorWithSRGBRed:r green:g blue:b alpha:alpha].CGColor;
-    }
+    plate.frame = CGRectMake((WIDTH - width) / 2, 0, width, HEIGHT);
+    CGImageRef image = draw(w, (float)scale, dots, still);
+    canvas.contentsScale = scale;
+    canvas.contents = (__bridge id)image;
+    CGImageRelease(image);
     [CATransaction commit];
 }
 
-// 0 hidden, 1 listening, 2 cleaning, 3 microphone refused.
+static void leave(double seconds, double delay, uint64_t mine, const uint64_t *turn) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (mine != *turn) return;
+        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = seconds; pill.animator.alphaValue = 0; }
+                            completionHandler:^{
+                                if (mine != *turn) return;
+                                display.paused = YES;
+                                [pill orderOut:nil];
+                            }];
+    });
+}
+
+// 0 hidden, 1 listening, 2 cleaning, 3 microphone refused, 4 text pasted.
 void mac_overlay(uint32_t next) {
     static uint64_t turn;
     uint64_t mine = ++turn;
-    state = next;
-    since = CACurrentMediaTime();
-    display.paused = next == HIDDEN || next == BLOCKED;
     if (next == HIDDEN) {
         // Appearing is instant, leaving is a short fade, which a new dictation interrupts.
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0.12; pill.animator.alphaValue = 0; }
-                            completionHandler:^{ if (mine == turn) [pill orderOut:nil]; }];
+        display.paused = YES;
+        state = next;
+        leave(0.12, 0, mine, &turn);
         return;
     }
+    state = next;
+    if (next == PASTED) {
+        // The wave clears from the middle, then the pill goes.
+        leave(0.12, 0.2, mine, &turn);
+        return;
+    }
+    display.paused = next == BLOCKED;
     label.hidden = next != BLOCKED;
-    for (int i = 0; i < BARS; i++) {
-        bars[i].hidden = next == BLOCKED;
-        if (next == LISTENING) heights[i] = REST;
+    canvas.hidden = next == BLOCKED;
+    if (next == BLOCKED) plate.frame = pill.contentView.bounds;
+    if (next == LISTENING) {
+        scope_restart();
+        last = CACurrentMediaTime();
     }
     NSRect s = NSScreen.mainScreen.visibleFrame;
     [pill setFrameOrigin:NSMakePoint(NSMidX(s) - WIDTH / 2, NSMinY(s) + 24)];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0; pill.animator.alphaValue = 1; }];
-    if (next != BLOCKED) overlay_frame(since);
+    if (next != BLOCKED) overlay_frame(CACurrentMediaTime());
     [pill orderFrontRegardless];
     if (next == BLOCKED) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (mine == turn) mac_overlay(HIDDEN); });
 }

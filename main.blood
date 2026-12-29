@@ -36,6 +36,9 @@ const STT: u32 = 5
 const HTTP: u32 = 6
 const READY: u32 = 7
 
+const HIDDEN: u32 = 0
+const PASTED: u32 = 4
+
 /// The keyboard code in mac.m knows this value too. A press shorter than this keeps listening until the next press, for hands-free dictation.
 const TAP_MS: u64 = 300
 /// Identifiers: `session * SLOTS + slot`. Speech pieces use the low slots, providers the high ones.
@@ -90,11 +93,12 @@ fn levels_from(ms: u64) -> Vec<f32> needs { Mac } {
     buf.slice(0, n)
 }
 
-fn App.idle(mut a: App) needs { Mac } {
+/// `pill` is what the overlay shows on the way out: `HIDDEN`, or `PASTED` once the text is in.
+fn App.idle(mut a: App, pill: u32) needs { Mac } {
     a.state = .Idle
     if !a.offline {
         Mac.audio_stop()
-        Mac.overlay(0)
+        Mac.overlay(pill)
     }
 }
 
@@ -148,7 +152,7 @@ fn App.maybe_clean(mut a: App) needs { Mac } {
     a.raw_at = Mac.now()
     if a.raw.is_empty() {
         Mac.log("nothing heard")
-        a.idle()
+        a.idle(HIDDEN)
         return
     }
     a.state = .Cleaning
@@ -198,7 +202,7 @@ fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
     Mac.paste(text)
     Mac.log("pasted ${Mac.now() - a.released} ms after release: ${a.audio_ms} ms of audio in ${a.pieces.len()} pieces, speech ${e.stt_ms} ms, cleanup ${e.clean_ms} ms by $by")
     Mac.history(line)
-    a.idle()
+    a.idle(PASTED)
 }
 
 /// While the user speaks: transcribe each phrase that ended in a pause.
@@ -221,7 +225,7 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
     } else if kind == CANCEL && (a.state == .Listening || (a.state != .Idle && ident == 0)) {
         // 0 is Escape. 1 is another shortcut, which must not discard a dictation that already ended.
         Mac.log("cancelled")
-        a.idle()
+        a.idle(HIDDEN)
     } else if kind == STT {
         let text = take_text(ident)
         if ident / SLOTS != a.session { return }

@@ -124,24 +124,13 @@ size_t mac_levels(uint64_t from_ms, float *out, size_t cap) {
     return n;
 }
 
-// Goertzel's filter on the last 512 samples, one voice band at a time, from 120 Hz to 5 kHz.
-void audio_bands(float out[BANDS]) {
-    enum { N = 512 };
-    uint64_t end = atomic_load_explicit(&written, memory_order_acquire);
-    memset(out, 0, BANDS * sizeof(float));
-    if (end < session_start + N) return;
-    const float *x = samples + end - N;
-    for (int b = 0; b < BANDS; b++) {
-        double k = 2 * cos(2 * M_PI * 120 * pow(5000.0 / 120, (double)b / (BANDS - 1)) / rate), s1 = 0, s2 = 0;
-        for (int i = 0; i < N; i++) {
-            double s0 = x[i] * (0.5 - 0.5 * cos(2 * M_PI * i / N)) + k * s1 - s2;
-            s2 = s1;
-            s1 = s0;
-        }
-        double db = 10 * log10((s1 * s1 + s2 * s2 - k * s1 * s2) / (N * N / 16.0) + 1e-12);
-        // High bands carry less energy in speech, so they get more gain.
-        out[b] = (float)fmin(1, fmax(0, (db + 62 + 1.6 * b) / 38));
-    }
+// The last 30 ms, dBFS.
+float audio_loudness(void) {
+    uint64_t end = atomic_load_explicit(&written, memory_order_acquire), n = (uint64_t)(rate * 0.03);
+    if (end < session_start + n) return -120;
+    float sum = 0;
+    for (uint64_t i = end - n; i < end; i++) sum += samples[i] * samples[i];
+    return 20 * log10f(sqrtf(sum / n) + 1e-6f);
 }
 
 // Feeds a recording instead of the microphone, at the speed it was spoken, then releases the key.
@@ -361,6 +350,11 @@ static void hotkey_try(void) {
 @implementation Menu
 - (void)quit { post(EV_QUIT, 0); }
 - (void)dictionary { dictionary_open(); }
+- (void)wave:(NSMenuItem *)i { overlay_set_dots(i.tag == 1); }
+- (BOOL)validateMenuItem:(NSMenuItem *)i {
+    if (i.action == @selector(wave:)) i.state = (i.tag == 1) == overlay_dots() ? NSControlStateValueOn : NSControlStateValueOff;
+    return YES;
+}
 @end
 static Menu *menu_target;
 static NSStatusItem *item;
@@ -396,6 +390,13 @@ void mac_init(bool ui) {
     NSMenu *m = [NSMenu new];
     [m addItemWithTitle:@"Dicte : maintiens ⌃⌥ et parle" action:nil keyEquivalent:@""];
     [m addItemWithTitle:@"Dictionnaire…" action:@selector(dictionary) keyEquivalent:@""].target = menu_target;
+    NSMenu *waves = [NSMenu new];
+    for (NSString *name in @[ @"Soie", @"Points" ]) {
+        NSMenuItem *w = [waves addItemWithTitle:name action:@selector(wave:) keyEquivalent:@""];
+        w.target = menu_target;
+        w.tag = waves.numberOfItems - 1;
+    }
+    [m addItemWithTitle:@"Vague" action:nil keyEquivalent:@""].submenu = waves;
     [m addItem:NSMenuItem.separatorItem];
     [m addItemWithTitle:@"Quitter" action:@selector(quit) keyEquivalent:@""].target = menu_target;
     item.menu = m;
