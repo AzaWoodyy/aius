@@ -742,6 +742,8 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
 static NSURLSession *web;
 static NSMutableDictionary<NSString *, NSString *> *keys;
 static NSMutableDictionary<NSNumber *, NSNumber *> *statuses;
+static NSMutableDictionary<NSNumber *, NSURLSessionDataTask *> *http_tasks;
+static NSMutableDictionary<NSString *, NSNumber *> *prewarm_at;
 static NSMutableDictionary<NSString *, NSDictionary<NSString *, NSNumber *> *> *health;
 
 NSDictionary<NSString *, NSNumber *> *provider_health(NSString *service) {
@@ -780,19 +782,47 @@ bool key_known(NSString *service) { return keys[service] != nil; }
 bool mac_has_key(const uint8_t *p, size_t n) { return key_known(str(p, n)); }
 static NSMutableURLRequest *request_with(NSString *url, NSString *secret) {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    r.assumesHTTP3Capable = YES;
     [r setValue:[@"Bearer " stringByAppendingString:secret ?: @""] forHTTPHeaderField:@"Authorization"];
     [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
     return r;
 }
 static NSMutableURLRequest *request(NSString *url, NSString *service) { return request_with(url, keys[service]); }
+void mac_prewarm(const uint8_t *u, size_t un) {
+    NSString *base = str(u, un);
+    if (!base.length) return;
+    double now = CACurrentMediaTime();
+    @synchronized(texts) {
+        NSNumber *prev = prewarm_at[base];
+        if (prev && now - prev.doubleValue < 3.0) return;
+        prewarm_at[base] = @(now);
+    }
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[base stringByAppendingString:@"/models"]]];
+    r.HTTPMethod = @"HEAD";
+    r.assumesHTTP3Capable = YES;
+    [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
+    [[web dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *res, NSError *e) {
+        (void)d; (void)res; (void)e;
+    }] resume];
+}
+void mac_cancel(uint64_t ident) {
+    NSURLSessionDataTask *task = nil;
+    @synchronized(texts) {
+        task = http_tasks[@(ident)];
+        [http_tasks removeObjectForKey:@(ident)];
+    }
+    [task cancel];
+}
 void mac_post(uint64_t ident, const uint8_t *u, size_t un, const uint8_t *k, size_t kn, const uint8_t *b, size_t bn) {
     NSString *service = str(k, kn);
     NSMutableURLRequest *r = request([str(u, un) stringByAppendingString:@"/chat/completions"], service);
     r.HTTPMethod = @"POST";
     r.HTTPBody = [NSData dataWithBytes:b length:bn];
     CFTimeInterval t0 = CACurrentMediaTime();
-    [[web dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *res, NSError *e) {
+    NSURLSessionDataTask *task = [web dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *res, NSError *e) {
+        @synchronized(texts) { [http_tasks removeObjectForKey:@(ident)]; }
+        if (e && [e.domain isEqualToString:NSURLErrorDomain] && e.code == NSURLErrorCancelled) return;
         int code = e ? -(int)labs(e.code) : (int)((NSHTTPURLResponse *)res).statusCode;
         int ms = (int)llround((CACurrentMediaTime() - t0) * 1000.0);
         @synchronized(texts) {
@@ -801,7 +831,9 @@ void mac_post(uint64_t ident, const uint8_t *u, size_t un, const uint8_t *k, siz
             health[service] = @{@"ok" : @(code == 200), @"status" : @(code), @"ms" : @(ms), @"seen" : @YES};
         }
         post(EV_HTTP, ident);
-    }] resume];
+    }];
+    @synchronized(texts) { http_tasks[@(ident)] = task; }
+    [task resume];
 }
 void key_save(NSString *service, NSString *key, void (^done)(NSString *)) {
     // The key goes on a command line read by `security`, so it may hold nothing that ends a word there.
@@ -1239,12 +1271,18 @@ void mac_init(bool ui) {
     texts = [NSMutableDictionary new];
     stt_dropped = [NSMutableSet new];
     statuses = [NSMutableDictionary new];
+    http_tasks = [NSMutableDictionary new];
+    prewarm_at = [NSMutableDictionary new];
     health = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
     bases = [NSMutableDictionary new];
     samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
     stt_queue = dispatch_queue_create("aius.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
+    c.URLCache = nil;
+    c.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    c.waitsForConnectivity = NO;
+    c.networkServiceType = NSURLNetworkServiceTypeResponsiveData;
     c.timeoutIntervalForRequest = 15;
     web = [NSURLSession sessionWithConfiguration:c];
     [NSApplication sharedApplication];

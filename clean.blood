@@ -94,8 +94,9 @@ fn escape_dictee(raw: str) -> str {
 /// `words` lists the user's own names, which the speech model often gets wrong.
 pub fn request(model: str, words: str, raw: str) -> str {
     let system = if words.is_empty() { PROMPT } else { "$PROMPT\n\nNoms que la personne utilise souvent. Quand un mot de la dictée y ressemble à l'oreille et que le sens de la phrase le permet, écris le nom : $words." }
+    let max_tokens = std.num.min(4000, std.num.max(256, raw.len() + 128))
     std.json.encode(Request {
-        model: model.clone(), temperature: 0, reasoning_effort: "none", max_completion_tokens: 4000
+        model: model.clone(), temperature: 0, reasoning_effort: "none", max_completion_tokens: max_tokens
         messages: [Message { role: "system", content: system }, Message { role: "user", content: "<dictee>${escape_dictee(raw)}</dictee>" }]
     })
 }
