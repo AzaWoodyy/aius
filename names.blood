@@ -4,70 +4,521 @@ namespace aius.names
 
 pub struct Name { pub name: str, pub heard: Vec<str> }
 
-pub fn parse(text: str) -> Vec<Name> {
-    let out: Vec<Name> = []
-    for line in text.lines() {
-        let parts = line.split("=")
-        let name = parts[0].trim().clone()
-        if name.is_empty() { continue }
-        let heard: Vec<str> = []
-        if parts.len() > 1 {
-            for h in parts[1].split(",") { if !h.trim().is_empty() { heard.push(h.trim().clone()) } }
-        }
-        out.push(Name { name, heard })
+@derive(Copy)
+struct CharSpan {
+    start: u64
+    end: u64
+    ch: std.text.Char
+    folded: std.text.Char
+}
+
+struct Rule {
+    parts: Vec<str>
+    to: str
+    allow_plural: bool
+}
+
+@derive(Copy)
+struct ScoredName {
+    idx: u64
+    score: u64
+    name_len: u64
+}
+
+struct QuerySpan {
+    fold: str
+    phon: str
+    is_stop: bool
+    is_single: bool
+}
+
+fn is_word_char(c: std.text.Char) -> bool { std.text.is_alphanumeric(c) }
+
+fn fold_char(c: std.text.Char) -> std.text.Char { std.text.lower_char(c) }
+
+fn push_ascii_folded(mut out: str, c: std.text.Char) {
+    let lc = fold_char(c)
+    if lc >= 0x00E0 && lc <= 0x00E5 { out.push("a") }
+    else if lc >= 0x00E8 && lc <= 0x00EB { out.push("e") }
+    else if lc >= 0x00EC && lc <= 0x00EF { out.push("i") }
+    else if lc >= 0x00F2 && lc <= 0x00F6 { out.push("o") }
+    else if lc >= 0x00F9 && lc <= 0x00FC { out.push("u") }
+    else if lc == 0x00E7 { out.push("c") }
+    else if lc == 0x00F1 { out.push("n") }
+    else if lc == 0x00FD || lc == 0x00FF { out.push("y") }
+    else if lc == 0x0153 { out.push("oe") }
+    else if lc == 0x00E6 { out.push("ae") }
+    else if (lc >= 97 && lc <= 122) || (lc >= 48 && lc <= 57) { std.text.push_scalar(mut out, lc) }
+}
+
+fn fold_alnum(s: str) -> str {
+    let out = ""
+    for c in s.chars() { push_ascii_folded(mut out, c) }
+    out
+}
+
+fn decode_spans(s: str) -> Vec<CharSpan> {
+    let out: Vec<CharSpan> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        out.push(CharSpan { start: i, end: i + d.len, ch: d.c, folded: fold_char(d.c) })
+        i += d.len
     }
     out
 }
 
-/// One or two letters, such as `R` for Air, also occur on their own. Only the language model can
-/// tell from the sentence, so these are never replaced blindly.
-fn ambiguous(heard: str) -> bool {
-    let letters: u64 = 0
-    for _ in heard.chars() { letters += 1 }
-    letters <= 2
+fn normalize_key(s: str) -> str {
+    let out = ""
+    let in_ws = false
+    let started = false
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            if started { in_ws = true }
+        } else {
+            if in_ws {
+                out.push(" ")
+                in_ws = false
+            }
+            std.text.push_scalar(mut out, fold_char(c))
+            started = true
+        }
+    }
+    out
 }
 
-/// The names for the prompt, each with its ambiguous forms: `Air (parfois transcrit "R"), Kerguelen`.
+fn split_pattern_parts(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if std.text.is_whitespace(c) {
+            if !cur.is_empty() {
+                parts.push(cur)
+                cur = ""
+            }
+        } else {
+            std.text.push_scalar(mut cur, fold_char(c))
+        }
+    }
+    if !cur.is_empty() { parts.push(cur) }
+    parts
+}
+
+fn is_short_stopword_3(w: str) -> bool {
+    w == "les" || w == "des" || w == "une" || w == "est" || w == "son" || w == "ses"
+        || w == "pas" || w == "par" || w == "sur" || w == "que" || w == "qui" || w == "aux"
+        || w == "mon" || w == "ton" || w == "nos" || w == "vos" || w == "ces" || w == "cet"
+        || w == "mes" || w == "tes" || w == "oui" || w == "non" || w == "moi" || w == "toi"
+        || w == "lui" || w == "eux" || w == "ont" || w == "ete" || w == "car" || w == "peu"
+        || w == "bon" || w == "mal" || w == "bas"
+        || w == "the" || w == "and" || w == "for" || w == "are" || w == "but" || w == "not"
+        || w == "you" || w == "all" || w == "can" || w == "had" || w == "her" || w == "was"
+        || w == "one" || w == "our" || w == "out" || w == "has" || w == "his" || w == "how"
+        || w == "its" || w == "may" || w == "new" || w == "now" || w == "old" || w == "see"
+        || w == "two" || w == "way" || w == "who" || w == "did" || w == "get" || w == "let"
+        || w == "put" || w == "say" || w == "she" || w == "too" || w == "use"
+}
+
+/// Short or high-frequency forms occur on their own, so only the language model can decide from context.
+fn ambiguous(heard: str) -> bool {
+    let alnum: u64 = 0
+    let alpha: u64 = 0
+    for c in heard.chars() {
+        if std.text.is_alphanumeric(c) { alnum += 1 }
+        if std.text.is_alphabetic(c) { alpha += 1 }
+    }
+    if alpha == 0 || alnum <= 2 { return true }
+    alnum == 3 && is_short_stopword_3(fold_alnum(heard))
+}
+
+pub fn parse(text: str) -> Vec<Name> {
+    let out: Vec<Name> = []
+    let name_idx = Map.new<str, u64>()
+    let seen_heard: Vec<Set<str>> = []
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let name = ""
+        let rest = ""
+        if (try trimmed.find("=")).ok() is .Some(eq) {
+            name = trimmed[0..eq].trim().clone()
+            rest = trimmed[eq + 1..trimmed.len()].trim().clone()
+        } else {
+            name = trimmed.clone()
+        }
+        if name.is_empty() { continue }
+        let nkey = normalize_key(name)
+        let idx: u64 = 0
+        if name_idx.lookup(nkey) is .Some(existing) {
+            idx = existing
+        } else {
+            idx = out.len()
+            name_idx.insert(move nkey, idx)
+            out.push(Name { name: name.clone(), heard: [] })
+            seen_heard.push(Set.new<str>())
+        }
+        if !rest.is_empty() {
+            for h in rest.split(",") {
+                let ht = h.trim().clone()
+                if ht.is_empty() { continue }
+                let hkey = normalize_key(ht)
+                if !hkey.is_empty() && !seen_heard[idx].contains(hkey) {
+                    seen_heard[idx].insert(move hkey)
+                    out[idx].heard.push(ht)
+                }
+            }
+        }
+    }
+    out
+}
+
+fn count_heard_owners(names: Vec<Name>) -> Map<str, u64> {
+    let counts = Map.new<str, u64>()
+    for n in names {
+        let local = Set.new<str>()
+        for h in n.heard {
+            let k = normalize_key(h)
+            if k.is_empty() || local.contains(k) { continue }
+            local.insert(k.clone())
+            let prev = counts.lookup(k) ?? 0
+            counts.insert(move k, prev + 1)
+        }
+    }
+    counts
+}
+
+/// The names for the prompt, each with its ambiguous or conflicting forms: `Air (parfois transcrit "R"), Kerguelen`.
 pub fn prompt(names: Vec<Name>) -> str {
+    let owners = count_heard_owners(names)
     let all: Vec<str> = []
     for n in names {
         let short: Vec<str> = []
-        for h in n.heard { if ambiguous(h) { short.push("\"$h\"") } }
+        for h in n.heard {
+            let conflict = (owners.lookup(normalize_key(h)) ?? 0) > 1
+            if ambiguous(h) || conflict { short.push("\"$h\"") }
+        }
         all.push(if short.is_empty() { n.name.clone() } else { "${n.name} (parfois transcrit ${std.text.join(short, " ou ")})" })
     }
     std.text.join(all, ", ")
 }
 
-/// Letters, digits and every byte of an accented letter.
-fn in_word(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b > 127
+fn ends_with_sibilant(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(s.len() - 1)
+    b == 's' || b == 'S' || b == 'x' || b == 'X' || b == 'z' || b == 'Z'
 }
 
-fn replace_word(text: str, from: str, to: str) -> str {
-    let out = ""
-    let done: u64 = 0
-    let search: u64 = 0
-    let low = std.text.ascii_lower_str(text)
-    let want = std.text.ascii_lower_str(from)
-    while (try low.find_from(want, search)).ok() is .Some(i) {
-        let end = i + from.len()
-        let whole = (i == 0 || !in_word(text.byte(i - 1))) && (end == text.len() || !in_word(text.byte(end)))
-        if whole {
-            out.push(text[done..i])
-            out.push(to)
-            done = end
+fn build_rules(names: Vec<Name>) -> Vec<Rule> {
+    let owners = count_heard_owners(names)
+    let rules: Vec<Rule> = []
+    for n in names {
+        for h in n.heard {
+            let k = normalize_key(h)
+            if k.is_empty() || ambiguous(h) || (owners.lookup(k) ?? 0) > 1 { continue }
+            let parts = split_pattern_parts(h)
+            if parts.is_empty() { continue }
+            let total_alnum: u64 = 0
+            for p in parts { for c in p.chars() { if is_word_char(c) { total_alnum += 1 } } }
+            let last = parts[parts.len() - 1]
+            let allow_plural = total_alnum >= 4 && !ends_with_sibilant(last)
+            rules.push(Rule { parts, to: n.name.clone(), allow_plural })
         }
-        search = end
     }
-    out.push(text[done..text.len()])
+    rules
+}
+
+fn match_part(spans: [CharSpan], pos: u64, part: str) -> Option<u64> {
+    let pi: u64 = 0
+    let cur = pos
+    while pi < part.len() {
+        if cur >= spans.len() { return .None }
+        let d = std.text.decode_char(part, pi)
+        if spans[cur].folded != d.c { return .None }
+        pi += d.len
+        cur += 1
+    }
+    .Some(cur)
+}
+
+fn match_rule_at(spans: [CharSpan], pos: u64, rule: Rule) -> Option<(u64, bool)> {
+    let cur = pos
+    let idx: u64 = 0
+    while idx < rule.parts.len() {
+        if idx > 0 {
+            if cur >= spans.len() { return .None }
+            if spans[cur].ch == 45 {
+                cur += 1
+            } else if std.text.is_whitespace(spans[cur].ch) {
+                while cur < spans.len() && std.text.is_whitespace(spans[cur].ch) { cur += 1 }
+            } else {
+                return .None
+            }
+        }
+        if match_part(spans, cur, rule.parts[idx]) is .Some(next) { cur = next } else { return .None }
+        idx += 1
+    }
+    if cur == spans.len() || !is_word_char(spans[cur].ch) { return .Some((cur, false)) }
+    if rule.allow_plural && cur < spans.len() && spans[cur].folded == 115 {
+        let after_s = cur + 1
+        if after_s == spans.len() || !is_word_char(spans[after_s].ch) { return .Some((after_s, true)) }
+    }
+    .None
+}
+
+/// Single-pass, non-cascading, longest-match-first replacement on Unicode word boundaries.
+pub fn fix(text: str, names: Vec<Name>) -> str {
+    if text.is_empty() || names.is_empty() { return text.clone() }
+    let rules = build_rules(names)
+    if rules.is_empty() { return text.clone() }
+    let spans = decode_spans(text)
+    let out = ""
+    let done_byte: u64 = 0
+    let i: u64 = 0
+    while i < spans.len() {
+        if i == 0 || !is_word_char(spans[i - 1].ch) {
+            let best_end: u64 = 0
+            let best_to = ""
+            let best_plural = false
+            let found = false
+            for r in rules {
+                if match_rule_at(spans, i, r) is .Some((end_pos, is_pl)) {
+                    if !found || end_pos > best_end || (end_pos == best_end && best_plural && !is_pl) {
+                        found = true
+                        best_end = end_pos
+                        best_to = r.to.clone()
+                        best_plural = is_pl
+                    }
+                }
+            }
+            if found {
+                out.push(text[done_byte..spans[i].start])
+                out.push(best_to)
+                if best_plural && !ends_with_sibilant(best_to) { out.push("s") }
+                done_byte = spans[best_end - 1].end
+                i = best_end
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(text[done_byte..text.len()])
     out
 }
 
-pub fn fix(text: str, names: Vec<Name>) -> str {
-    let out = text.clone()
-    for n in names {
-        for h in n.heard { if !ambiguous(h) { out = replace_word(out, h, n.name) } }
+/// Bilingual FR/EN phonetic key for local Top-K candidate retrieval before cloud cleanup.
+fn phonetic_key(s: str) -> str {
+    let raw = fold_alnum(s)
+    let n = raw.len()
+    if n == 0 { return "" }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let b = raw.byte(i)
+        let b1: u8 = if i + 1 < n { raw.byte(i + 1) } else { 0 }
+        let b2: u8 = if i + 2 < n { raw.byte(i + 2) } else { 0 }
+        let b3: u8 = if i + 3 < n { raw.byte(i + 3) } else { 0 }
+        if b == 'a' && b1 == 'u' && b2 == 'l' && b3 == 't' && i + 4 == n { buf.push('o'); i += 4; continue }
+        if b == 'e' && b1 == 'a' && b2 == 'u' { buf.push('o'); i += 3; continue }
+        if b == 'g' && b1 == 'u' && (b2 == 'e' || b2 == 'i' || b2 == 'y') { buf.push('g'); i += 2; continue }
+        if b == 'q' && b1 == 'u' && (b2 == 'e' || b2 == 'i' || b2 == 'a' || b2 == 'o') { buf.push('k'); i += 2; continue }
+        if b == 'p' && b1 == 'h' { buf.push('f'); i += 2; continue }
+        if b == 't' && b1 == 'h' { buf.push('t'); i += 2; continue }
+        if (b == 'c' || b == 's') && b1 == 'h' { buf.push('s'); i += 2; continue }
+        if (b == 'c' && b1 == 'k') || (b == 'q' && b1 == 'u') { buf.push('k'); i += 2; continue }
+        if b == 'g' && b1 == 'n' { buf.push('n'); i += 2; continue }
+        if b == 'a' && b1 == 'u' { buf.push('o'); i += 2; continue }
+        if b == 'o' && (b1 == 'u' || b1 == 'o') { buf.push('u'); i += 2; continue }
+        if b == 'e' && (b1 == 'e' || b1 == 'a') { buf.push('i'); i += 2; continue }
+        if ((b == 'a' || b == 'e') && (b1 == 'i' || b1 == 'y')) || (b == 'o' && b1 == 'e') || (b == 'e' && b1 == 'u') { buf.push('e'); i += 2; continue }
+        if b == 'h' { i += 1; continue }
+        if b == 'c' { buf.push(if b1 == 'e' || b1 == 'i' || b1 == 'y' { 's' } else { 'k' }); i += 1; continue }
+        if b == 'q' { buf.push('k'); i += 1; continue }
+        if b == 'g' { buf.push(if b1 == 'e' || b1 == 'i' || b1 == 'y' { 'j' } else { 'g' }); i += 1; continue }
+        if b == 'z' { buf.push('s'); i += 1; continue }
+        if b == 'y' { buf.push('i'); i += 1; continue }
+        if b == 'w' { buf.push('u'); i += 1; continue }
+        if b == 'x' { buf.push('k'); buf.push('s'); i += 1; continue }
+        buf.push(b)
+        i += 1
     }
+    let dedup: Vec<u8> = []
+    for ch in buf { if dedup.is_empty() || dedup[dedup.len() - 1] != ch { dedup.push(ch) } }
+    let end = dedup.len()
+    if end > 4 {
+        let last = dedup[end - 1]
+        if last == 'e' || last == 's' || last == 't' || last == 'd' { end -= 1 }
+    }
+    let out = ""
+    for k in 0..end { std.text.push_scalar(mut out, dedup[k].to_u64().to_u32()) }
+    out
+}
+
+fn is_common_word(w: str) -> bool {
+    if w.len() <= 2 || is_short_stopword_3(w) { return true }
+    w == "pour" || w == "avec" || w == "dans" || w == "plus" || w == "tout" || w == "tous"
+        || w == "toute" || w == "toutes" || w == "mais" || w == "comme" || w == "bien" || w == "tres"
+        || w == "fait" || w == "faire" || w == "etre" || w == "avoir" || w == "sont" || w == "etait"
+        || w == "nous" || w == "vous" || w == "elles" || w == "cette" || w == "celui" || w == "celle"
+        || w == "leur" || w == "leurs" || w == "sans" || w == "sous" || w == "vers" || w == "chez"
+        || w == "entre" || w == "apres" || w == "avant" || w == "depuis" || w == "pendant"
+        || w == "alors" || w == "donc" || w == "aussi" || w == "encore" || w == "quand" || w == "comment"
+        || w == "pourquoi" || w == "merci" || w == "bonjour" || w == "salut" || w == "demain"
+        || w == "matin" || w == "soir" || w == "midi" || w == "heure" || w == "heures" || w == "jour"
+        || w == "jours" || w == "semaine" || w == "mois" || w == "annee" || w == "temps" || w == "moment"
+        || w == "peux" || w == "peut" || w == "veux" || w == "veut" || w == "dois" || w == "doit"
+        || w == "faut" || w == "voir" || w == "voit" || w == "regarder" || w == "regarde" || w == "regardes"
+        || w == "envoyer" || w == "envoie" || w == "appeler" || w == "appelle" || w == "parler"
+        || w == "parle" || w == "penser" || w == "pense" || w == "crois" || w == "croire" || w == "savoir"
+        || w == "sais" || w == "prendre" || w == "prends" || w == "mettre" || w == "mets" || w == "passer"
+        || w == "passe" || w == "venir" || w == "viens" || w == "aller" || w == "vais" || w == "partir"
+        || w == "dire" || w == "ecrire" || w == "lire" || w == "finir" || w == "ouvrir" || w == "fermer"
+        || w == "lancer" || w == "lance" || w == "relancer" || w == "relance" || w == "verifier"
+        || w == "verifie" || w == "corriger" || w == "corrige" || w == "tester" || w == "teste"
+        || w == "ajouter" || w == "ajoute" || w == "supprimer" || w == "changer" || w == "garder"
+        || w == "logs" || w == "mail" || w == "email" || w == "message" || w == "fichier" || w == "fichiers"
+        || w == "dossier" || w == "client" || w == "clients" || w == "equipe" || w == "projet"
+        || w == "devis" || w == "facture" || w == "reunion" || w == "point" || w == "suite" || w == "coup"
+        || w == "juste" || w == "petit" || w == "petite" || w == "grand" || w == "grande" || w == "autre"
+        || w == "autres" || w == "meme" || w == "memes" || w == "chose" || w == "choses" || w == "quelque"
+        || w == "beaucoup" || w == "vraiment" || w == "toujours" || w == "jamais" || w == "parfois"
+        || w == "ici" || w == "rien" || w == "personne" || w == "probleme" || w == "question"
+        || w == "reponse" || w == "idee" || w == "serveur" || w == "service" || w == "page" || w == "code"
+        || w == "test" || w == "tests" || w == "version" || w == "mise" || w == "ligne" || w == "lignes"
+        || w == "base" || w == "donnees" || w == "texte" || w == "liste" || w == "carte" || w == "menu"
+        || w == "bouton" || w == "ecran" || w == "couleur" || w == "erreur" || w == "erreurs"
+        || w == "puis" || w == "ensuite" || w == "sinon" || w == "enfin" || w == "pardon" || w == "desole"
+        || w == "super" || w == "genial" || w == "parfait" || w == "accord" || w == "voila" || w == "voici"
+        || w == "lundi" || w == "mardi" || w == "mercredi" || w == "jeudi" || w == "vendredi"
+        || w == "samedi" || w == "dimanche" || w == "aujourd" || w == "hui" || w == "hier"
+        || w == "that" || w == "this" || w == "with" || w == "from" || w == "they" || w == "have"
+        || w == "will" || w == "would" || w == "could" || w == "should" || w == "about" || w == "there"
+        || w == "their" || w == "what" || w == "when" || w == "where" || w == "which" || w == "while"
+        || w == "check" || w == "please" || w == "thanks" || w == "thank" || w == "hello" || w == "today"
+        || w == "tomorrow" || w == "monday" || w == "tuesday" || w == "wednesday" || w == "thursday"
+        || w == "friday" || w == "meeting" || w == "file" || w == "files" || w == "send" || w == "call"
+        || w == "need" || w == "want" || w == "make" || w == "take" || w == "look" || w == "just"
+        || w == "good" || w == "great" || w == "sure" || w == "okay" || w == "done" || w == "work"
+        || w == "team" || w == "time" || w == "next" || w == "week" || w == "morning" || w == "later"
+        || w == "update" || w == "review" || w == "build" || w == "deploy" || w == "server" || w == "issue"
+        || w == "pull" || w == "push" || w == "merge" || w == "branch" || w == "commit" || w == "status"
+}
+
+fn build_query_spans(raw: str) -> Vec<QuerySpan> {
+    let toks: Vec<str> = []
+    let cur = ""
+    for c in raw.chars() {
+        if is_word_char(c) { push_ascii_folded(mut cur, c) }
+        else if !cur.is_empty() { toks.push(cur); cur = "" }
+    }
+    if !cur.is_empty() { toks.push(cur) }
+    let spans: Vec<QuerySpan> = []
+    let seen = Set.new<str>()
+    let n = toks.len()
+    for i in 0..n {
+        let t = toks[i]
+        let stop = is_common_word(t)
+        if !seen.contains(t) {
+            seen.insert(t.clone())
+            spans.push(QuerySpan { fold: t.clone(), phon: phonetic_key(t), is_stop: stop, is_single: true })
+        }
+        if i + 1 < n {
+            let t2 = toks[i + 1]
+            let stop2 = is_common_word(t2)
+            let bi = "${t}${t2}"
+            if bi.len() <= 28 && !seen.contains(bi) {
+                seen.insert(bi.clone())
+                spans.push(QuerySpan { fold: bi.clone(), phon: phonetic_key(bi), is_stop: stop && stop2 && (t.len() <= 3 || t2.len() <= 3), is_single: false })
+            }
+        }
+        if i + 2 < n {
+            let t2 = toks[i + 1]
+            let t3 = toks[i + 2]
+            let tri = "${t}${t2}${t3}"
+            if tri.len() <= 28 && !(stop && is_common_word(t2) && is_common_word(t3)) && !seen.contains(tri) {
+                seen.insert(tri.clone())
+                spans.push(QuerySpan { fold: tri.clone(), phon: phonetic_key(tri), is_stop: false, is_single: false })
+            }
+        }
+    }
+    spans
+}
+
+fn abs_diff(a: u64, b: u64) -> u64 { if a >= b { a - b } else { b - a } }
+
+fn score_form(q_spans: [QuerySpan], form_fold: str, form_phon: str, is_explicit_heard: bool) -> u64 {
+    let flen = form_fold.len()
+    let plen = form_phon.len()
+    if flen == 0 { return 0 }
+    let best: u64 = 0
+    for q in q_spans {
+        let qlen = q.fold.len()
+        if q.fold == form_fold {
+            if flen <= 2 { if q.is_single && is_explicit_heard { return 1000 } }
+            else { return 1000 }
+        }
+        if q.is_stop || flen <= 2 { continue }
+        if qlen == flen + 1 && q.fold.starts_with(form_fold) && q.fold.byte(qlen - 1) == 's' {
+            if 950 > best { best = 950 }
+            continue
+        }
+        if flen == 3 {
+            if plen >= 3 && q.phon == form_phon && abs_diff(qlen, flen) <= 1 && std.text.damerau_levenshtein(q.fold, form_fold, 1).is_some() {
+                if 850 > best { best = 850 }
+            }
+            continue
+        }
+        let qplen = q.phon.len()
+        if plen >= 4 && q.phon == form_phon && abs_diff(qlen, flen) <= 4 {
+            if 900 > best { best = 900 }
+            continue
+        }
+        if plen >= 4 && qplen >= 4 && abs_diff(qplen, plen) <= 1 && std.text.damerau_levenshtein(q.phon, form_phon, 1) == .Some(1) {
+            if plen >= 5 && qplen >= 5 && abs_diff(qlen, flen) <= 3 {
+                let safe = if plen >= 6 {
+                    std.text.damerau_levenshtein(q.fold, form_fold, 3).is_some() || q.phon.byte(0) == form_phon.byte(0)
+                } else {
+                    (q.phon.byte(0) == form_phon.byte(0) && std.text.damerau_levenshtein(q.fold, form_fold, 3).is_some()) || std.text.damerau_levenshtein(q.fold, form_fold, 2).is_some()
+                }
+                if safe && 800 > best { best = 800 }
+            } else if q.phon.byte(0) == form_phon.byte(0) && abs_diff(qlen, flen) <= 2 && std.text.damerau_levenshtein(q.fold, form_fold, 2).is_some() {
+                if 760 > best { best = 760 }
+            }
+        }
+        if flen >= 5 && qlen >= 5 && abs_diff(qlen, flen) <= 1 && std.text.damerau_levenshtein(q.fold, form_fold, 1) == .Some(1) {
+            if 750 > best { best = 750 }
+        }
+        if plen >= 7 && qplen >= 7 && abs_diff(qplen, plen) <= 2 && q.phon.byte(0) == form_phon.byte(0) && abs_diff(qlen, flen) <= 4
+            && std.text.damerau_levenshtein(q.phon, form_phon, 2) == .Some(2) && std.text.damerau_levenshtein(q.fold, form_fold, 3).is_some() {
+            if 680 > best { best = 680 }
+        }
+    }
+    best
+}
+
+/// Selects at most `max_k` entries phonetically or lexically plausible for `raw` (0 on ordinary utterances).
+pub fn select(raw: str, all: Vec<Name>, max_k: u64) -> Vec<Name> {
+    if raw.is_empty() || all.is_empty() || max_k == 0 { return [] }
+    let q_spans = build_query_spans(raw)
+    if q_spans.is_empty() { return [] }
+    let hits: Vec<ScoredName> = []
+    for idx in 0..all.len() {
+        let entry = all[idx]
+        let best = score_form(q_spans, fold_alnum(entry.name), phonetic_key(entry.name), false)
+        for h in entry.heard {
+            let hs = score_form(q_spans, fold_alnum(h), phonetic_key(h), true)
+            if hs > best { best = hs }
+        }
+        if best >= 680 { hits.push(ScoredName { idx, score: best, name_len: entry.name.len() }) }
+    }
+    if hits.is_empty() { return [] }
+    hits.sort_by(|a, b| {
+        if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+        else if a.name_len != b.name_len { if a.name_len > b.name_len { .Less } else { .Greater } }
+        else if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+    })
+    let limit = std.num.min(hits.len(), max_k)
+    let out: Vec<Name> = []
+    for k in 0..limit { out.push(all[hits[k].idx].clone()) }
     out
 }
 
@@ -79,11 +530,46 @@ test "replaces whole heard words only" {
     assert fix("", n) == ""
 }
 
-test "case does not matter, and one or two letters are left to the language model" {
+test "case does not matter, and short ambiguous forms are left to the language model" {
     let n = parse("Air = R\nIxe = X, Aix\nretrigger = au trigger")
     assert fix("Au trigger de R et aix", n) == "retrigger de R et Ixe"
     assert prompt(n) == "Air (parfois transcrit \"R\"), Ixe (parfois transcrit \"X\"), retrigger"
     let accents = parse("Dès = dé")
     assert fix("un dé", accents) == "un dé"
     assert prompt(accents) == "Dès (parfois transcrit \"dé\")"
+}
+
+test "folds uppercase French accents and respects typographic word boundaries" {
+    let n = parse("Emil = émile\nMaëlys = maëlis\nAnouk = Anouka, Anouque\nOedipe = œdipe")
+    assert fix("ÉMILE, MAËLIS et ŒDIPE", n) == "Emil, Maëlys et Oedipe"
+    assert fix("l’Anouka, «Anouque», à\u{00A0}Anouka, Anouka\u{202F}!", n) == "l’Anouk, «Anouk», à\u{00A0}Anouk, Anouk\u{202F}!"
+    assert fix("ÉAnouka et Anoukaé", n) == "ÉAnouka et Anoukaé"
+}
+
+test "single-pass replacement never cascades and handles multi-word whitespace, plurals, and conflicts" {
+    let n = parse("Alpha = Bravo\nCharlie = Alpha\nWorktree = work tri\nretrigger = au trigger")
+    assert fix("Bravo et Alpha", n) == "Alpha et Charlie"
+    assert fix("les work  tris et au-trigger", n) == "les Worktrees et retrigger"
+
+    let dup = parse("Anouk = Anouka, ANOUKA\nAnouk = Anouque")
+    assert dup.len() == 1 && dup[0].heard.len() == 2
+
+    let conflict = parse("Anouk = Anouka, Anouque\nAnouck = Anouka")
+    assert fix("Anouka et Anouque", conflict) == "Anouka et Anouk"
+    assert prompt(conflict) == "Anouk (parfois transcrit \"Anouka\"), Anouck (parfois transcrit \"Anouka\")"
+
+    let stops = parse("Lesley = les\nTheo = the\nAir = r.")
+    assert fix("les logs and the r.", stops) == "les logs and the r."
+}
+
+test "select returns empty on ordinary utterances and recalls phonetically close names" {
+    let d = parse("Kerguelen\nMaëlys\nAnouk = Anouka\nCerebras\nGroq\nLangfuse\nWorktree\nAir = R")
+    assert select("Oui merci", d, 10).is_empty()
+    assert select("Peux-tu regarder les logs demain matin ?", d, 10).is_empty()
+    let hit = select("Envoie un mail à Maélis et Sérébra sur langue fuse", d, 10)
+    let p = prompt(hit)
+    assert p.contains("Maëlys") && p.contains("Cerebras") && p.contains("Langfuse")
+    assert select("Envoie un mail à Maélis et Sérébra sur langue fuse", d, 2).len() == 2
+    let r_hit = select("Regarde R dans la liste", d, 10)
+    assert r_hit.len() == 1 && r_hit[0].name == "Air"
 }
