@@ -373,6 +373,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
         // The newest word comes first, as it is the one just added.
         words = words.reverseObjectEnumerator.allObjects;
         nothing.stringValue = e ? @"Le dictionnaire est illisible" : words.count ? @"" : @"Aucun mot pour l’instant";
+        trouble.stringValue = e ? @"" : editing ? @"Échap pour ne rien changer" : words.count ? @"Clique sur un mot pour le modifier" : @"";
         add.enabled = !e;
         [table reloadData];
     } else if (current == PAGE_HISTORY) {
@@ -440,7 +441,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     word.field.stringValue = w.name ?: @"";
     heard.field.stringValue = w.heard ?: @"";
     add.title = add.accessibilityLabel = w ? @"Enregistrer" : @"Ajouter";
-    trouble.stringValue = w ? @"Échap pour ne rien changer" : @"Clique sur un mot pour le modifier";
+    trouble.stringValue = w ? @"Échap pour ne rien changer" : words.count ? @"Clique sur un mot pour le modifier" : @"";
 }
 - (void)pick {
     if (table.clickedRow < 0) return;
