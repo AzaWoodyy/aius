@@ -1,5 +1,5 @@
 // Clicks through the settings window with fake data and checks every page and shortcut.
-// It sends real ⌥Space events to the system for a second, so keep your hands off the keyboard.
+// It never takes the focus, but sends one real ⌥Space to the system.
 #include "shortcut.m"
 #import <objc/runtime.h>
 #include "settings.m"
@@ -35,9 +35,20 @@ static NSURL*opened;@interface NSWorkspace (T)
 @implementation NSWorkspace (T)
 -(BOOL)fake_open:(NSURL*)u{opened=u;return YES;}
 @end
+@interface NSApplication (T)
+@end
+@implementation NSApplication (T)
+-(void)fake_activate{}
+@end
+@interface NSWindow (T)
+@end
+@implementation NSWindow (T)
+-(void)fake_front:(id)s{[self orderBack:nil];}
+@end
+static void swap(Class c,SEL a,SEL b){method_exchangeImplementations(class_getInstanceMethod(c,a),class_getInstanceMethod(c,b));}
 int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];dir=@(v[2]);ev=[NSMutableArray new];ks=[NSMutableSet setWithObjects:@"groq",@"cerebras",nil];
  NSString*dom=NSProcessInfo.processInfo.processName;[NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];
- [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];[NSApp finishLaunching];overlay_make();shortcut_try();
+ [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];[NSApp finishLaunching];overlay_make();shortcut_try();swap(NSApplication.class,@selector(activate),@selector(fake_activate));swap(NSWindow.class,@selector(makeKeyAndOrderFront:),@selector(fake_front:));
  NSMenu*bar=[NSMenu new],*ed=[[NSMenu alloc]initWithTitle:@"E"];[ed addItemWithTitle:@"Copier" action:@selector(copy:) keyEquivalent:@"c"];[bar addItemWithTitle:@"E" action:nil keyEquivalent:@""].submenu=ed;NSApp.mainMenu=bar;
  double now=NSDate.date.timeIntervalSince1970;NSMutableString*h=[NSMutableString new];
  [h appendString:@"{\"raw\":\"a\",\"clean\":\"Ajoute une ligne sur les délais à la fin.\",\"by\":\"groq\",\"audio_ms\":4100}\n"];
@@ -69,7 +80,7 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  NSUInteger ms=ev.count?[ev.lastObject[1] unsignedIntegerValue]:0;printf("     held %lu ms, trusted %d\n",(unsigned long)ms,AXIsProcessTrusted());ck("system hot key: press, release, time held",[evs() isEqual:@"12"]&&ms>300&&ms<700);
  [ch performClick:nil];mod(FN,63);mod(0,63);key(0,GLOBE,@"");ck("fn alone",[C() isEqual:@"fn"]&&!recording);evs();
  mod(FN,63);mod(0,63);key(0,GLOBE,@"");ck("fn: press then release, globe ignored",[evs() isEqual:@"12"]);mod(FN,63);key(FN,124,@"x");mod(0,63);ck("fn and an arrow is not a dictation",[evs() isEqual:@"13"]);
- [ch performClick:nil];ck("no hint at first",says(@"Échap"));run(4.1);ck("a hint when no key arrives",says(@"autre app"));shot("silent");[ch performClick:nil];evs();
+ [ch performClick:nil];ck("no hint at first",says(@"Échap"));run(4.1);ck("a hint when no key arrives",says(@"autre app"));[(id)settings windowDidResignKey:[NSNotification notificationWithName:@"x" object:W]];ck("leaving the window ends the recording",!recording&&!says(@"autre app"));[ch performClick:nil];shot("silent");[ch performClick:nil];evs();
  [ch performClick:nil];key(0,96,[NSString stringWithFormat:@"%C",(unichar)NSF5FunctionKey]);ck("F5 alone",[C() isEqual:@"F5"]);
  loaded=false;name=nil;ck("kept after a restart",[C() isEqual:@"F5"]);
  [ch performClick:nil];mod(CT,59);mod(CT|OP,58);mod(0,58);if(![C() isEqual:@"⌃+⌥"])printf("     got %s, recording %d stale %d, real modifiers %llx\n",C().UTF8String,recording,stale,CGEventSourceFlagsState(1));ck("back to ctrl+opt",[C() isEqual:@"⌃+⌥"]&&hot==NULL);evs();
