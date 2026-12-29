@@ -170,6 +170,11 @@ fn dedup_norm(raw: str) -> str {
 
 fn core_len(raw: str) -> u64 { dedup_norm(raw).len() }
 
+fn has_alnum(s: str) -> bool {
+    for c in s.chars() { if std.text.is_alphanumeric(c) { return true } }
+    false
+}
+
 fn last_repair_end(raw: str) -> Option<u64> {
     let low = std.text.ascii_lower_str(raw)
     let markers: Vec<str> = [
@@ -185,7 +190,8 @@ fn last_repair_end(raw: str) -> Option<u64> {
         let pos: u64 = 0
         while (try low.find_from(m, pos)).ok() is .Some(i) {
             let end = i + m.len()
-            if !found || end > best { found = true; best = end }
+            // Ignore tag questions like "..., non ?" where no replacement words follow.
+            if has_alnum(raw[end..raw.len()]) && (!found || end > best) { found = true; best = end }
             pos = end
         }
     }
@@ -278,25 +284,14 @@ fn has_file_ext(low: str) -> bool {
         || low.ends_with(".pdf") || low.ends_with(".png") || low.ends_with(".m") || low.ends_with(".c") || low.ends_with(".h")
 }
 
-/// Joins only true thousands groups (`1 500`, `12 345 678`) so adjacent numbers (`80 443`) stay separate.
-fn compact_thousands_spaces(s: str) -> str {
+/// Collapses spaces, dots, or hyphens between digits in the model answer so formatted phone numbers (`06 12 34 56 78`) and thousands (`1 500`) match raw runs.
+fn compact_answer_digits(s: str) -> str {
     let out = ""
     let i: u64 = 0
     while i < s.len() {
-        if is_ascii_digit(s.byte(i)) {
-            let j = i
-            while j < s.len() && is_ascii_digit(s.byte(j)) { j += 1 }
-            let lead = j - i
-            out.push(s[i..j])
-            i = j
-            if lead >= 1 && lead <= 3 {
-                while i + 4 <= s.len() && s.byte(i) == ' '
-                    && is_ascii_digit(s.byte(i + 1)) && is_ascii_digit(s.byte(i + 2)) && is_ascii_digit(s.byte(i + 3))
-                    && (i + 4 == s.len() || !is_ascii_digit(s.byte(i + 4))) {
-                    out.push(s[i + 1..i + 4])
-                    i += 4
-                }
-            }
+        let b = s.byte(i)
+        if (b == ' ' || b == '.' || b == '-') && i > 0 && i + 1 < s.len() && is_ascii_digit(s.byte(i - 1)) && is_ascii_digit(s.byte(i + 1)) {
+            i += 1
             continue
         }
         let d = std.text.decode_char(s, i)
@@ -313,7 +308,7 @@ fn critical_tokens_preserved(raw: str, text: str) -> bool {
     if active.is_empty() { return true }
 
     let text_low = std.text.ascii_lower_str(text)
-    let text_num = compact_thousands_spaces(text_low)
+    let text_num = compact_answer_digits(text_low)
     let cur = ""
     let tokens: Vec<str> = []
     for c in active.chars() {
@@ -422,6 +417,7 @@ test "accepts a finished answer, strips echoed <dictee>, and allows filler-prefi
     assert check(200, reply_of("À 6h."), "À 5h, euh non, 6h.") == .Ok("À 6h.")
     assert check(200, reply_of("Cela coûte 1 500 euros."), "Cela coûte 1500 euros.") == .Ok("Cela coûte 1 500 euros.")
     assert check(200, reply_of("Cela coûte 1500 euros."), "Cela coûte 1 500 euros.") == .Ok("Cela coûte 1500 euros.")
+    assert check(200, reply_of("Appelle au 06 12 34 56 78 pour confirmer."), "Appelle au 0612345678 pour confirmer.") == .Ok("Appelle au 06 12 34 56 78 pour confirmer.")
 }
 
 test "refuses errors, hijacked answers, translations, silent drops, and lost critical tokens" {
@@ -440,4 +436,5 @@ test "refuses errors, hijacked answers, translations, silent drops, and lost cri
     assert check(200, reply_of("Lance sur le serveur."), "Lance /commit sur src/main.blood et vérifie le port 8443.") == .Reject("silent_drop")
     assert check(200, reply_of("Lance le commit sur le serveur et vérifie le port."), "Lance /commit sur src/main.blood et vérifie le port 8443.") == .Reject("critical_token_lost")
     assert check(200, reply_of("Oui."), "Peux-tu m'expliquer pourquoi le build échoue sur ce serveur ?") == .Reject("silent_drop")
+    assert check(200, reply_of("Envoie le devis à Paul."), "Envoie le devis de 4500 euros à Paul, relance le client sur le port 8443 et préviens Julie, ce serait mieux, non ?") == .Reject("silent_drop")
 }

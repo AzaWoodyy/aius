@@ -14,7 +14,7 @@
 #include "transcribe.h"
 
 enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 8, MAX_RATE = 192000 };
-static const size_t SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024;
+static const size_t SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024;
 
 static NSString *str(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
@@ -99,6 +99,8 @@ static id audio_cfg_obs;
 static uint64_t mic_use;
 static bool mic_active;
 static bool active_mic_is_bt;
+static int cfg_reopens;
+static _Atomic uint32_t active_channel;
 
 static bool lid_closed(void) {
     io_service_t root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"));
@@ -187,26 +189,43 @@ static AVAudioSinkNode *make_sink(uint64_t cap) {
                 if (ch <= 1) {
                     memcpy(dst, src, n * sizeof(float));
                 } else {
-                    UInt32 best = 0;
-                    float best_e = -1.0f;
+                    UInt32 cur = atomic_load_explicit(&active_channel, memory_order_relaxed);
+                    if (cur >= ch) cur = 0;
+                    float cur_e = 0, best_e = -1.0f;
+                    UInt32 best = cur;
                     for (UInt32 c = 0; c < ch; c++) {
                         float e = 0;
                         for (AVAudioFrameCount i = 0; i < n; i++) { float v = src[i * ch + c]; e += v * v; }
+                        if (c == cur) cur_e = e;
                         if (e > best_e) { best_e = e; best = c; }
                     }
-                    for (AVAudioFrameCount i = 0; i < n; i++) dst[i] = src[i * ch + best];
+                    // Stick to the current channel unless another carries clearly more speech energy.
+                    if (best != cur && best_e > 1e-6f && best_e > cur_e * 2.0f) {
+                        cur = best;
+                        atomic_store_explicit(&active_channel, cur, memory_order_relaxed);
+                    }
+                    for (AVAudioFrameCount i = 0; i < n; i++) dst[i] = src[i * ch + cur];
                 }
             } else {
-                const float *best_src = NULL;
-                float best_e = -1.0f;
-                for (UInt32 b = 0; b < in->mNumberBuffers; b++) {
+                UInt32 nb = in->mNumberBuffers;
+                UInt32 cur = atomic_load_explicit(&active_channel, memory_order_relaxed);
+                if (cur >= nb) cur = 0;
+                float cur_e = -1.0f, best_e = -1.0f;
+                UInt32 best = cur;
+                for (UInt32 b = 0; b < nb; b++) {
                     const float *src = (const float *)in->mBuffers[b].mData;
                     if (!src || in->mBuffers[b].mDataByteSize < n * sizeof(float)) continue;
                     float e = 0;
                     for (AVAudioFrameCount i = 0; i < n; i++) e += src[i] * src[i];
-                    if (e > best_e) { best_e = e; best_src = src; }
+                    if (b == cur) cur_e = e;
+                    if (e > best_e) { best_e = e; best = b; }
                 }
-                if (best_src) memcpy(dst, best_src, n * sizeof(float));
+                if (best != cur && (cur_e < 0.0f || (best_e > 1e-6f && best_e > cur_e * 2.0f))) {
+                    cur = best;
+                    atomic_store_explicit(&active_channel, cur, memory_order_relaxed);
+                }
+                const float *chosen = (const float *)in->mBuffers[cur].mData;
+                if (chosen && in->mBuffers[cur].mDataByteSize >= n * sizeof(float)) memcpy(dst, chosen, n * sizeof(float));
             }
             atomic_store_explicit(&written, w + n, memory_order_release);
         }
@@ -218,6 +237,7 @@ static bool mic_open(bool keep_rate) {
     if (engine.isRunning) return true;
     double prev_rate = rate;
     mic_close();
+    atomic_store_explicit(&active_channel, 0, memory_order_relaxed);
     engine = [AVAudioEngine new];
     AudioDeviceID def = default_input_device();
     AudioDeviceID bound = kAudioObjectUnknown;
@@ -262,9 +282,10 @@ static bool mic_open(bool keep_rate) {
             mic_close();
             return;
         }
-        // Recover seamlessly if the new route keeps the same sample rate; otherwise finish with captured speech.
-        if (!mic_open(true)) {
-            note(@"audio route rate changed mid-dictation, finishing captured audio");
+        // Recover once seamlessly if the new route keeps the same sample rate; otherwise finish with captured speech.
+        if (cfg_reopens++ > 0 || !mic_open(true)) {
+            mic_close();
+            note(@"audio route changed mid-dictation, finishing captured audio");
             post(EV_FINISH, 0);
         }
     }];
@@ -273,6 +294,7 @@ static bool mic_open(bool keep_rate) {
 
 bool mac_audio_start(void) {
     if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return false;
+    cfg_reopens = 0;
     // Rewinding is only safe while the audio thread is stopped, so a warm microphone keeps appending.
     if (engine.isRunning && atomic_load(&written) > (uint64_t)(rate * MAX_SECONDS / 2)) mic_close();
     if (!engine.isRunning) {
@@ -629,7 +651,11 @@ static NSArray<NSPasteboardItem *> *snapshot_pasteboard(NSPasteboard *pb, BOOL *
             NSNumber *f = flags[t];
             if (f && (f.unsignedIntValue & kPasteboardFlavorPromised)) continue;
             NSData *d = [it dataForType:t];
-            if (!d || total + d.length > SNAPSHOT_MAX_BYTES) continue;
+            if (!d) continue;
+            if (total + d.length > SNAPSHOT_MAX_BYTES) {
+                note([NSString stringWithFormat:@"clipboard flavor %@ skipped (%zu bytes over cap)", t, (size_t)d.length]);
+                continue;
+            }
             [copy setData:d forType:t];
             total += d.length;
             any = YES;
