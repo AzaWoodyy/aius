@@ -391,12 +391,21 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     change.title = change.accessibilityLabel = @"Annuler";
     shortcut_help.stringValue = @"Échap pour garder l’ancien";
     __weak Settings *me = self;
+    static NSUInteger turn;
+    NSUInteger mine = ++turn;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (mine == turn) [me silent];
+    });
     shortcut_record(^(NSArray *keys) { me.shown = keys; }, ^{ me.shown = nil; }, ^(NSString *why) { [me refused:why]; });
 }
 - (void)setShown:(NSArray<NSString *> *)keys {
     if (keys) { caps.keys = keys; return; }
     shortcut_help.stringValue = @"";
     [self refresh];
+}
+/// Another app can keep a key for itself, often fn, and then nothing arrives here.
+- (void)silent {
+    if (current == PAGE_GENERAL && caps.recording && !caps.keys.count) shortcut_help.stringValue = @"Rien ? Une autre app la garde";
 }
 - (void)refused:(NSString *)why {
     caps.keys = @[];

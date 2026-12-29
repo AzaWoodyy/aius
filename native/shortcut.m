@@ -1,5 +1,4 @@
-// The dictation shortcut: modifiers alone are watched without swallowing anything, a key with modifiers is reserved with the system,
-// and fn alone is taken before other apps, because one that uses it too hides it from everyone after it.
+// The dictation shortcut: modifiers alone are watched without swallowing anything, a key with modifiers is reserved with the system.
 #import <Carbon/Carbon.h>
 #include "native.h"
 
@@ -91,62 +90,7 @@ static void release(void) {
     held = false;
 }
 
-// ---- fn alone, on its own thread so that a busy app never delays the keyboard ----
 static const int GLOBE = 179; // a key press macOS adds when fn goes up
-static CFMachPortRef fn_tap;
-static void on_key(NSEvent *e);
-static void record(NSEvent *e);
-
-static CGEventRef on_fn(CGEventTapProxy p, CGEventType type, CGEventRef e, void *u) {
-    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        CFMachPortRef tap = fn_tap;
-        if (tap) CGEventTapEnable(tap, true);
-        return e;
-    }
-    if (CGEventGetIntegerValueField(e, kCGKeyboardEventKeycode) != kVK_Function) return e;
-    id kept = (__bridge_transfer id)CGEventCreateCopy(e);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSEvent *k = [NSEvent eventWithCGEvent:(__bridge CGEventRef)kept];
-        if (recording) record(k);
-        else on_key(k);
-    });
-    return NULL;
-}
-static void fn_thread_run(void) {
-    [NSThread currentThread].name = @"aius.fn";
-    [NSRunLoop.currentRunLoop addPort:[NSMachPort port] forMode:NSDefaultRunLoopMode]; // keeps it alive without a tap
-    [NSRunLoop.currentRunLoop run];
-}
-/// Takes fn while it is the shortcut or may become it. The last app to ask is the first served, so asking again puts Aius back in front.
-static void take_fn(void) {
-    static NSThread *thread;
-    static CFRunLoopRef loop;
-    if (fn_tap) {
-        CFMachPortRef old = fn_tap;
-        fn_tap = NULL;
-        CFMachPortInvalidate(old);
-        CFRelease(old);
-    }
-    if (!AXIsProcessTrusted() || !(recording || current.mods == FN)) return;
-    if (!thread) {
-        dispatch_semaphore_t up = dispatch_semaphore_create(0);
-        thread = [[NSThread alloc] initWithBlock:^{
-            loop = CFRunLoopGetCurrent();
-            dispatch_semaphore_signal(up);
-            fn_thread_run();
-        }];
-        thread.qualityOfService = NSQualityOfServiceUserInteractive;
-        [thread start];
-        dispatch_semaphore_wait(up, DISPATCH_TIME_FOREVER);
-    }
-    fn_tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, CGEventMaskBit(kCGEventFlagsChanged), on_fn, NULL);
-    if (!fn_tap) { note(@"macOS refused to watch fn"); return; }
-    CFRunLoopSourceRef s = CFMachPortCreateRunLoopSource(NULL, fn_tap, 0);
-    CFRunLoopAddSource(loop, s, kCFRunLoopCommonModes);
-    CFRelease(s);
-    CFRunLoopWakeUp(loop);
-}
-
 // A release carries how long the keys were down, timed by the keyboard and not by a busy main thread.
 static void on_key(NSEvent *e) {
     if (e.type == NSEventTypeKeyDown) {
@@ -165,7 +109,7 @@ static void on_key(NSEvent *e) {
     if (f == 0) foreign = false;
     if (f & ~current.mods) foreign = true;
     if (f == current.mods && !held && current.side && e.keyCode != current.side) foreign = true;
-    uint64_t ms = (uint64_t)((e.timestamp - held_since) * 1000);
+    uint64_t ms = (uint64_t)fmax(0, (e.timestamp - held_since) * 1000);
     if (f == current.mods && !held && !foreign) { held = true; held_since = e.timestamp; post(EV_PRESS, 0); }
     else if (f != current.mods && held) { held = false; foreign && ms < 300 ? post(EV_CANCEL, 1) : post(EV_RELEASE, ms); } // 300 is TAP_MS in press.blood
 }
@@ -207,7 +151,6 @@ static void choose(Shortcut s, NSString *key) {
     [prefs() setObject:@{@"mods" : @(s.mods), @"touche" : @(s.key), @"cote" : @(s.side), @"nom" : key ?: @""} forKey:SHORTCUT];
     recording = false;
     foreign = false;
-    take_fn();
     on_done();
 }
 static void record(NSEvent *e) {
@@ -239,13 +182,11 @@ void shortcut_record(void (^shown)(NSArray<NSString *> *), void (^done)(void), v
     on_refused = refused;
     peak = 0;
     recording = true;
-    take_fn();
 }
 void shortcut_record_stop(void) {
     if (!recording) return;
     recording = false;
     foreign = false;
-    take_fn();
     reserve(current);
 }
 
@@ -266,12 +207,6 @@ void shortcut_try(void) {
     // The system delivers other apps' keys only once Accessibility is granted, so this is retried until it is.
     if (ready || !AXIsProcessTrusted()) return;
     ready = true;
-    take_fn();
-    // An app that starts later, or comes back after sleep, may have put itself in front.
-    for (NSNotificationName n in @[ NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidWakeNotification ])
-        [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:n object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *x) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (fn_tap && !held) take_fn(); });
-        }];
     [NSEvent addGlobalMonitorForEventsMatchingMask:m | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) { if (!recording) on_key(e); }];
     note(@"hotkey ready");
 }

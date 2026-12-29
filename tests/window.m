@@ -1,5 +1,5 @@
 // Clicks through the settings window with fake data and checks every page and shortcut.
-// It sends real ⌥Space and fn events to the system for a second, so keep your hands off the keyboard.
+// It sends real ⌥Space events to the system for a second, so keep your hands off the keyboard.
 #include "shortcut.m"
 #import <objc/runtime.h>
 #include "settings.m"
@@ -25,7 +25,6 @@ static void key(NSEventModifierFlags f,int code,NSString*c){T+=.05;[NSApp postEv
 static NSString*C(void){return [shortcut_caps() componentsJoinedByString:@"+"];}
 static NSString*file(void){return [NSString stringWithContentsOfFile:data_path(@"mots.txt") encoding:4 error:nil];}
 static NSString*evs(void){NSMutableString*s=[NSMutableString new];for(NSArray*e in ev)[s appendFormat:@"%@",e[0]];[ev removeAllObjects];return s;}
-static int rivals;static CGEventRef rival(CGEventTapProxy p,CGEventType t,CGEventRef e,void*u){if(t!=kCGEventFlagsChanged)return e;if(CGEventGetIntegerValueField(e,kCGKeyboardEventKeycode)!=63)return e;rivals++;return NULL;}
 static bool has(NSString*n){return [NSFileManager.defaultManager fileExistsAtPath:data_path(n)];}
 #define CT NSEventModifierFlagControl
 #define OP NSEventModifierFlagOption
@@ -68,15 +67,9 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  for(int d=1;d>=0;d--){CGEventRef e=CGEventCreateKeyboardEvent(src,49,d);CGEventSetFlags(e,kCGEventFlagMaskAlternate);CGEventPost(kCGHIDEventTap,e);CFRelease(e);run(.4);}
  {CGEventRef e=CGEventCreateKeyboardEvent(src,58,false);CGEventSetFlags(e,0);CGEventPost(kCGHIDEventTap,e);CFRelease(e);run(.15);for(NSUInteger i=ev.count;i-->0;)if([ev[i][0] intValue]>2)[ev removeObjectAtIndex:i];ck("test leaves no key down",!(CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState)&kCGEventFlagMaskAlternate));}
  NSUInteger ms=ev.count?[ev.lastObject[1] unsignedIntegerValue]:0;printf("     held %lu ms, trusted %d\n",(unsigned long)ms,AXIsProcessTrusted());ck("system hot key: press, release, time held",[evs() isEqual:@"12"]&&ms>300&&ms<700);
- // A stand-in for another app that takes fn: it was there first and swallows everything, so nothing reaches the real ones.
- {CFMachPortRef o=CGEventTapCreate(kCGHIDEventTap,kCGHeadInsertEventTap,kCGEventTapOptionDefault,CGEventMaskBit(kCGEventFlagsChanged),rival,NULL);CFRunLoopAddSource(CFRunLoopGetMain(),CFMachPortCreateRunLoopSource(NULL,o,0),kCFRunLoopCommonModes);
-  void(^fn)(bool)=^(bool d){CGEventRef e=CGEventCreateKeyboardEvent(src,63,d);CGEventSetType(e,kCGEventFlagsChanged);CGEventSetFlags(e,d?kCGEventFlagMaskSecondaryFn:0);CGEventPost(kCGHIDEventTap,e);CFRelease(e);run(.15);};
-  evs();fn(true);fn(false);ck("fn is left to others while it is not the shortcut",rivals==2&&!ev.count);rivals=0;
-  [ch performClick:nil];fn(true);fn(false);ck("fn alone chosen although another app takes it",[C() isEqual:@"fn"]&&rivals==0);shot("fn");evs();
-  fn(true);run(.3);fn(false);NSUInteger ms=ev.count?[ev.lastObject[1] unsignedIntegerValue]:0;printf("     fn held %lu ms\n",(unsigned long)ms);ck("fn: press, release, and the other app sees nothing",[evs() isEqual:@"12"]&&ms>300&&ms<700&&rivals==0);
-  key(FN,GLOBE,@"");ck("the globe key press macOS adds is ignored",![evs() length]);
-  fn(true);key(FN,124,@"x");fn(false);ck("fn and an arrow is not a dictation",[evs() isEqual:@"13"]);
-  CFMachPortInvalidate(o);}
+ [ch performClick:nil];mod(FN,63);mod(0,63);key(0,GLOBE,@"");ck("fn alone",[C() isEqual:@"fn"]&&!recording);evs();
+ mod(FN,63);mod(0,63);key(0,GLOBE,@"");ck("fn: press then release, globe ignored",[evs() isEqual:@"12"]);mod(FN,63);key(FN,124,@"x");mod(0,63);ck("fn and an arrow is not a dictation",[evs() isEqual:@"13"]);
+ [ch performClick:nil];ck("no hint at first",says(@"Échap"));run(4.1);ck("a hint when no key arrives",says(@"autre app"));shot("silent");[ch performClick:nil];evs();
  [ch performClick:nil];key(0,96,[NSString stringWithFormat:@"%C",(unichar)NSF5FunctionKey]);ck("F5 alone",[C() isEqual:@"F5"]);
  loaded=false;name=nil;ck("kept after a restart",[C() isEqual:@"F5"]);
  [ch performClick:nil];mod(CT,59);mod(CT|OP,58);mod(0,58);if(![C() isEqual:@"⌃+⌥"])printf("     got %s, recording %d stale %d, real modifiers %llx\n",C().UTF8String,recording,stale,CGEventSourceFlagsState(1));ck("back to ctrl+opt",[C() isEqual:@"⌃+⌥"]&&hot==NULL);evs();
