@@ -99,11 +99,13 @@ static size_t copy_utf8_capped(NSString *s, uint8_t *dst, size_t cap, bool keep_
 
 typedef struct {
     uint64_t session;
+    uint64_t probe; // one session probes several times, and only the last probe may answer
     pid_t front_pid;
     uint32_t bundle_kind;
     uint32_t kind;
     bool ready;
     bool secure_known;
+    bool password; // seen in this session: its words may hold the password even after the focus moved
     bool secure;
     uint8_t before[CARET_BUF_CAP];
     size_t before_len;
@@ -131,11 +133,11 @@ static NSString *ax_string_for_range(AXUIElementRef el, NSInteger loc, NSInteger
     return out;
 }
 
-static void publish_secure(uint64_t session, bool sec, dispatch_semaphore_t sem) {
+static void publish_secure(uint64_t probe, bool sec, dispatch_semaphore_t sem) {
     bool wake = false;
     os_unfair_lock_lock(&caret_lock);
-    if (caret_cache.session == session && !caret_cache.secure_known) {
-        caret_cache.secure = sec;
+    if (caret_cache.probe == probe && !caret_cache.secure_known) {
+        caret_cache.secure = sec || caret_cache.password;
         caret_cache.secure_known = true;
         wake = true;
     }
@@ -143,9 +145,9 @@ static void publish_secure(uint64_t session, bool sec, dispatch_semaphore_t sem)
     if (wake && sem) dispatch_semaphore_signal(sem);
 }
 
-static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_bundle, dispatch_semaphore_t sem) {
+static void run_caret_probe(uint64_t session, uint64_t probe, bool text, pid_t front_pid, NSString *front_bundle, dispatch_semaphore_t sem) {
     os_unfair_lock_lock(&caret_lock);
-    bool stale = (caret_cache.session != session);
+    bool stale = (caret_cache.probe != probe);
     os_unfair_lock_unlock(&caret_lock);
     if (stale) return;
 
@@ -156,7 +158,7 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     AXError ferr = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focused);
     CFRelease(sys);
     if (ferr != kAXErrorSuccess || !focused) {
-        publish_secure(session, ferr == kAXErrorCannotComplete, sem);
+        publish_secure(probe, ferr == kAXErrorCannotComplete, sem);
         return;
     }
 
@@ -165,7 +167,7 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     AXUIElementGetPid(el, &ax_pid);
     if (ax_pid == getpid()) {
         CFRelease(focused);
-        publish_secure(session, false, sem);
+        publish_secure(probe, false, sem);
         return;
     }
     AXUIElementSetMessagingTimeout(el, CARET_AX_TIMEOUT);
@@ -178,7 +180,7 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     if (err != kAXErrorSuccess || !values || CFGetTypeID(values) != CFArrayGetTypeID() || CFArrayGetCount(values) != 3) {
         if (values) CFRelease(values);
         CFRelease(focused);
-        publish_secure(session, err == kAXErrorCannotComplete, sem);
+        publish_secure(probe, err == kAXErrorCannotComplete, sem);
         return;
     }
 
@@ -189,8 +191,18 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
         subrole = [(__bridge NSString *)sub copy];
         if (CFEqual(sub, kAXSecureTextFieldSubrole)) secure = true;
     }
+    if (secure) {
+        os_unfair_lock_lock(&caret_lock);
+        if (caret_cache.session == session) caret_cache.password = true;
+        os_unfair_lock_unlock(&caret_lock);
+    }
     // Publish secure status immediately before slower surrounding-text AX queries.
-    publish_secure(session, secure, sem);
+    publish_secure(probe, secure, sem);
+    if (!text) {
+        CFRelease(values);
+        CFRelease(focused);
+        return;
+    }
 
     NSString *effective_bundle = front_bundle;
     if (ax_pid > 0 && ax_pid != front_pid) {
@@ -280,7 +292,7 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     CFRelease(focused);
 
     os_unfair_lock_lock(&caret_lock);
-    if (caret_cache.session == session) {
+    if (caret_cache.probe == probe) {
         bool sec = caret_cache.secure || secure;
         caret_cache.kind = kind;
         caret_cache.before_len = sec ? 0 : copy_utf8_capped(before, caret_cache.before, CARET_BUF_CAP, true);
@@ -290,17 +302,22 @@ static void run_caret_probe(uint64_t session, pid_t front_pid, NSString *front_b
     os_unfair_lock_unlock(&caret_lock);
 }
 
-void mac_caret_probe(uint64_t session) {
+/// `text`: also read what stands around the caret. A pause only needs to know whether the field is a password.
+void mac_caret_probe(uint64_t session, bool text) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t pid = front.processIdentifier;
     NSString *bundle = [front.bundleIdentifier copy] ?: @"";
     uint32_t bkind = caret_classify_app(bundle, nil);
     bool sec = IsSecureEventInputEnabled();
-    bool should_probe = !sec && AXIsProcessTrusted() && pid > 0 && pid != getpid();
-    dispatch_semaphore_t sem = should_probe ? dispatch_semaphore_create(0) : nil;
+    bool trusted = AXIsProcessTrusted();
 
     os_unfair_lock_lock(&caret_lock);
+    caret_cache.password = sec || (caret_cache.session == session && caret_cache.password);
+    sec = caret_cache.password;
+    bool should_probe = !sec && trusted && pid > 0 && pid != getpid();
+    dispatch_semaphore_t sem = should_probe ? dispatch_semaphore_create(0) : nil;
     caret_cache.session = session;
+    uint64_t probe = ++caret_cache.probe;
     caret_cache.front_pid = pid;
     caret_cache.bundle_kind = bkind;
     caret_cache.kind = bkind;
@@ -315,10 +332,10 @@ void mac_caret_probe(uint64_t session) {
     if (!should_probe) return;
     if (!caret_queue) caret_queue = dispatch_queue_create("aius.caret", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     dispatch_async(caret_queue, ^{
-        @autoreleasepool { run_caret_probe(session, pid, bundle, sem); }
-        publish_secure(session, false, sem);
+        @autoreleasepool { run_caret_probe(session, probe, text, pid, bundle, sem); }
+        publish_secure(probe, false, sem);
         os_unfair_lock_lock(&caret_lock);
-        if (caret_cache.session == session) caret_cache.ready = true;
+        if (caret_cache.probe == probe) caret_cache.ready = true;
         os_unfair_lock_unlock(&caret_lock);
     });
 }
@@ -364,6 +381,17 @@ bool mac_caret_secure(uint64_t session) {
     }
     os_unfair_lock_unlock(&caret_lock);
     return sec;
+}
+
+/// With an early cleanup the paste can come before the probe has read the text: wait for it, 60 ms at most.
+void mac_caret_settle(uint64_t session) {
+    for (int i = 0; i < 60; i++) {
+        os_unfair_lock_lock(&caret_lock);
+        bool wait = caret_cache.session == session && !caret_cache.ready;
+        os_unfair_lock_unlock(&caret_lock);
+        if (!wait) return;
+        usleep(1000);
+    }
 }
 
 uint32_t mac_caret_kind(uint64_t session) {

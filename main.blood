@@ -24,6 +24,7 @@ extern service Mac {
     fn audio_ms() -> u64 = "mac_audio_ms"
     fn levels(from_ms: u64, mut out: [f32]) -> u64 = "mac_levels"
     fn stt_load(path: [u8]) = "mac_stt_load"
+    fn stt_wake() = "mac_stt_wake"
     fn stt(ident: u64, from_ms: u64, to_ms: u64) = "mac_stt"
     fn stt_drop(ident: u64) = "mac_stt_drop"
     fn key(name: [u8], url: [u8]) = "mac_key"
@@ -35,8 +36,9 @@ extern service Mac {
     fn take(ident: u64, mut out: [u8]) -> u64 = "mac_take"
     fn paste(text: [u8]) = "mac_paste"
     fn overlay(state: u32) = "mac_overlay"
-    fn caret_probe(session: u64) = "mac_caret_probe"
+    fn caret_probe(session: u64, text: bool) = "mac_caret_probe"
     fn caret_secure(session: u64) -> bool = "mac_caret_secure"
+    fn caret_settle(session: u64) = "mac_caret_settle"
     fn caret_kind(session: u64) -> u32 = "mac_caret_kind"
     fn caret_before(session: u64, mut out: [u8]) -> u64 = "mac_caret_before"
     fn caret_after(session: u64, mut out: [u8]) -> u64 = "mac_caret_after"
@@ -69,6 +71,8 @@ const MAX_PROMPT_NAMES: u64 = 10
 /// Identifiers: `session * SLOTS + slot`. Speech jobs use the low slots, providers the high ones.
 const SLOTS: u64 = 1_000_000
 const PROVIDER_SLOT: u64 = 900_000
+/// Cleanups sent during a pause, before the user stops.
+const EARLY_SLOT: u64 = 950_000
 
 @derive(Copy, Eq)
 enum State { Idle, Listening, Closing, Transcribing, Cleaning }
@@ -82,6 +86,9 @@ struct Entry { at: u64, raw: str, clean: str, by: str, audio_ms: u64, stt_ms: u6
 
 /// A stretch of speech, given to the speech model as `job`.
 struct Piece { job: u64 = 0, done: bool = false, text: str = "" }
+
+/// A cleanup asked during a pause, in case the user was done. It counts only when the final text is the same as `raw`.
+struct Early { ident: u64 = 0, raw: str = "", asked_at: u64 = 0, answered_at: u64 = 0, status: i32 = 0, body: str = "" }
 
 struct App {
     /// Reads a recording and prints, instead of the microphone and the front app.
@@ -115,6 +122,10 @@ struct App {
     names_ver: u64 = 0
     names_loaded: bool = false
     raw_at: u64 = 0
+    /// When the first cleanup request counts from: earlier than `raw_at` when an early one was kept.
+    race_at: u64 = 0
+    early: Early = Early {}
+    earlies: u64 = 0
     race: race.Race = race.Race {}
     asked_at: Vec<u64> = []
     slot_done: Vec<bool> = []
@@ -171,6 +182,7 @@ fn App.feed_levels(mut a: App) needs { Mac } {
 
 fn App.cancel_requests(a: App) needs { Mac } {
     for i in 0..a.race.asked { Mac.cancel_http(a.session * SLOTS + PROVIDER_SLOT + i) }
+    if a.early.ident > 0 { Mac.cancel_http(a.early.ident) }
 }
 
 /// `pill` is what the overlay shows on the way out: `HIDDEN`, or `PASTED` once the text is in.
@@ -288,10 +300,13 @@ fn App.start(mut a: App) needs { Mac } {
     a.race = race.Race {}
     a.asked_at = []
     a.slot_done = []
+    a.early = Early {}
+    a.earlies = 0
     a.refresh_names()
     if !a.offline {
         Mac.active(true)
         for p in a.providers { Mac.prewarm(p.url) }
+        Mac.stt_wake()
         Mac.audio_hold()
         if !Mac.audio_start() {
             Mac.log("microphone unavailable")
@@ -322,6 +337,8 @@ fn App.transcribe(mut a: App, to_ms: u64) needs { Mac } {
     a.draft_ms = to_ms
     a.cut_state.mark_draft((to_ms - a.piece_ms) / cut.FRAME_MS)
     a.jobs += 1
+    // Read now whether the field is a password, so the early cleanup knows without waiting.
+    if a.state == .Listening && !a.offline { Mac.caret_probe(a.session, false) }
     Mac.stt(a.session * SLOTS + a.draft.job, a.piece_ms, to_ms)
 }
 
@@ -350,7 +367,7 @@ fn App.finish(mut a: App) needs { Mac } {
     a.released = Mac.now()
     if !a.offline {
         Mac.overlay(CLEANING)
-        Mac.caret_probe(a.session)
+        Mac.caret_probe(a.session, true)
     }
     a.feed_levels()
     a.check_draft()
@@ -368,15 +385,51 @@ fn App.close_tail(mut a: App) needs { Mac } {
     }
 }
 
-fn App.maybe_clean(mut a: App) needs { Mac } {
-    if a.state != .Transcribing { return }
+/// The words of `pieces`, or `.None` while one is still being transcribed.
+fn App.said(a: App, pieces: Vec<Piece>) -> Option<str> {
     let said: Vec<str> = []
-    for p in a.pieces {
-        if !p.done { return }
+    for p in pieces {
+        if !p.done { return .None }
         if !p.text.is_empty() { said.push(p.text.clone()) }
     }
-    a.raw = names.fix(std.text.join(said, " "), a.names)
+    .Some(names.fix(std.text.join(said, " "), a.names))
+}
+
+fn App.ask(a: App, ident: u64, p: clean.Provider, raw: str) needs { Mac } {
+    let chosen = names.select(raw, a.names, MAX_PROMPT_NAMES)
+    Mac.send(ident, p.url, p.name, clean.request(p.model, names.prompt(chosen), raw))
+}
+
+/// The user paused and the draft is ready: clean it now. Nothing leaves the Mac from a password field.
+fn App.clean_early(mut a: App) needs { Mac } {
+    if a.state != .Listening || a.draft_ms == 0 || !a.draft.done || a.providers.is_empty() { return }
+    // Until the second tap comes, this may be another app's shortcut.
+    if !a.offline && !a.hands_free && (a.tapped > 0 || (!mode().hold && mode().taps == 2)) { return }
+    let pieces = a.pieces.clone()
+    pieces.push(a.draft.clone())
+    if a.said(pieces) is .Some(raw) {
+        if raw.is_empty() || (a.early.ident > 0 && a.early.raw == raw) { return }
+        if !a.offline && Mac.caret_secure(a.session) { return }
+        if a.early.ident > 0 { Mac.cancel_http(a.early.ident) }
+        let ident = a.session * SLOTS + EARLY_SLOT + a.earlies
+        a.earlies += 1
+        a.early = Early { ident, raw: raw.clone(), asked_at: Mac.now() }
+        a.ask(ident, a.providers[0], raw)
+    }
+}
+
+fn App.maybe_clean(mut a: App) needs { Mac } {
+    if a.state != .Transcribing { return }
+    match a.said(a.pieces) {
+        .None => return
+        .Some(raw) => a.raw = raw
+    }
     a.raw_at = Mac.now()
+    a.race_at = a.raw_at
+    if a.early.ident > 0 && a.early.raw != a.raw {
+        Mac.cancel_http(a.early.ident)
+        a.early = Early {}
+    }
     if a.raw.is_empty() {
         Mac.log("nothing heard")
         a.finish_session(HIDDEN)
@@ -388,18 +441,28 @@ fn App.maybe_clean(mut a: App) needs { Mac } {
         return
     }
     a.state = .Cleaning
+    if a.early.ident > 0 {
+        a.race.asked = 1
+        a.asked_at.push(a.early.asked_at)
+        a.slot_done.push(false)
+        // A late answer is hedged at once, and the time to give up stays whole.
+        a.race_at = std.num.max(a.early.asked_at, a.raw_at - std.num.min(a.raw_at, a.hedge_ms))
+        if a.early.answered_at > 0 {
+            a.judge(0, a.early.status, a.early.body.clone(), a.early.answered_at)
+            return
+        }
+    }
     a.advance()
 }
 
 /// Moves the cleanup on: ask the next provider, wait, or fall back to the raw text.
 fn App.advance(mut a: App) needs { Mac } {
-    match race.step_with(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len(), a.hedge_ms) {
+    match race.step_with(a.race, Mac.now() - a.race_at, a.raw.len(), a.providers.len(), a.hedge_ms) {
         .Wait => {}
         .GiveUp => a.deliver(a.raw.clone(), "brut")
         .Ask => {
             let p = a.providers[a.race.asked].clone()
-            let chosen = names.select(a.raw, a.names, MAX_PROMPT_NAMES)
-            Mac.send(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p.url, p.name, clean.request(p.model, names.prompt(chosen), a.raw))
+            a.ask(a.session * SLOTS + PROVIDER_SLOT + a.race.asked, p, a.raw)
             a.asked_at.push(Mac.now())
             a.slot_done.push(false)
             a.race.asked += 1
@@ -410,11 +473,29 @@ fn App.advance(mut a: App) needs { Mac } {
 fn App.answered(mut a: App, ident: u64) needs { Mac } {
     let status = Mac.status(ident)
     let body = a.take_text(ident)
-    if ident / SLOTS != a.session || a.state != .Cleaning { return }
-    let slot = ident % SLOTS - PROVIDER_SLOT
+    if ident / SLOTS != a.session { return }
+    let now = Mac.now()
+    if ident % SLOTS >= EARLY_SLOT {
+        if ident != a.early.ident { return }
+        if a.state == .Cleaning {
+            a.judge(0, status, body, now)
+        } else if status == 200 {
+            a.early.answered_at = now
+            a.early.status = status
+            a.early.body = body
+        } else {
+            // A failure during a pause costs nothing: the normal request is sent at the end.
+            a.early = Early {}
+        }
+        return
+    }
+    if a.state == .Cleaning { a.judge(ident % SLOTS - PROVIDER_SLOT, status, body, now) }
+}
+
+/// `now` is when the answer came, which may be before the user stopped.
+fn App.judge(mut a: App, slot: u64, status: i32, body: str, now: u64) needs { Mac } {
     if slot < a.slot_done.len() { a.slot_done[slot] = true }
     let name = a.providers[slot].name.clone()
-    let now = Mac.now()
     let prev = a.health_of(name)
     match clean.check(status, body, a.raw) {
         .Ok(text) => {
@@ -426,6 +507,16 @@ fn App.answered(mut a: App, ident: u64) needs { Mac } {
         .Reject(why) => {
             Mac.log("$name refused ($why), status $status")
             a.health.insert(name, race.record_fail(prev, now, race.is_transport_reject(why)))
+            if a.providers.len() == 1 && a.early.ident > 0 && race.is_transport_reject(why) {
+                // The early request was a bonus: without a backup, its failure still leaves the normal one to send.
+                a.early = Early {}
+                a.race = race.Race {}
+                a.asked_at = []
+                a.slot_done = []
+                a.race_at = Mac.now()
+                a.advance()
+                return
+            }
             a.race.failed += 1
             a.advance()
         }
@@ -433,6 +524,7 @@ fn App.answered(mut a: App, ident: u64) needs { Mac } {
 }
 
 fn App.fit_paste(mut a: App, text: str) -> str needs { Mac } {
+    Mac.caret_settle(a.session)
     let bn = Mac.caret_before(a.session, mut a.caret_buf)
     let before = try { std.text.from_utf8_slice(a.caret_buf[0..bn])? } catch { std.Malformed { .. } => { Mac.log("caret text is not UTF-8"); "" } }
     let an = Mac.caret_after(a.session, mut a.caret_buf)
@@ -465,7 +557,7 @@ fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
         return
     }
     Mac.paste(a.fit_paste(text))
-    Mac.log("pasted ${Mac.now() - a.released} ms after release: ${a.audio_ms} ms of audio in ${a.pieces.len()} pieces, speech ${e.stt_ms} ms, cleanup ${e.clean_ms} ms by $by")
+    Mac.log("pasted ${Mac.now() - a.released} ms after release: ${a.audio_ms} ms of audio in ${a.pieces.len()} pieces, speech ${e.stt_ms} ms, cleanup ${e.clean_ms} ms by $by, ${a.earlies} early")
     Mac.history(line)
     a.finish_session(PASTED)
 }
@@ -551,6 +643,7 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         if a.draft_ms > 0 && a.draft.job == heard.job { a.draft = heard.clone() }
         for i in 0..a.pieces.len() { if a.pieces[i].job == heard.job { a.pieces[i] = heard.clone() } }
         a.maybe_clean()
+        a.clean_early()
     } else if kind == HTTP {
         a.answered(ident)
     }
@@ -560,7 +653,7 @@ fn App.wait_ms(a: App) -> u32 needs { Mac } {
     match a.state {
         .Idle | .Transcribing => 0
         .Listening | .Closing => 20
-        .Cleaning => race.next_ms_with(a.race, Mac.now() - a.raw_at, a.raw.len(), a.providers.len(), a.hedge_ms)
+        .Cleaning => race.next_ms_with(a.race, Mac.now() - a.race_at, a.raw.len(), a.providers.len(), a.hedge_ms)
     }
 }
 

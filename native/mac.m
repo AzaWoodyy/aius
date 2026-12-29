@@ -1248,6 +1248,26 @@ void mac_stt_load(const uint8_t *p, size_t n) {
     model_failed_meta = nil;
     load_model_async(path, model_file_meta(), true);
 }
+static double stt_used; // on stt_queue only
+static double awake_or_not(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; } // counts the Mac's sleep too
+// After minutes without work, macOS takes the model out of GPU memory and the next run is up to 450 ms slower.
+// One second of silence brings it back while the user speaks.
+void mac_stt_wake(void) {
+    dispatch_async(stt_queue, ^{
+        if (app_closing || !stt || stt_on_cpu || awake_or_not() - stt_used < 60) return;
+        @synchronized(stt_dropped) {
+            stt_job = 0;
+            stt_stop = false;
+        }
+        static const float silence[16000];
+        struct transcribe_run_params p;
+        transcribe_run_params_init(&p);
+        p.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+        p.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
+        transcribe_run(stt, silence, 16000, &p);
+        stt_used = awake_or_not();
+    });
+}
 void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     drain_audio();
     NSMutableData *pcm = nil;
@@ -1290,6 +1310,7 @@ void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
             stt_stop = false;
         }
         NSString *t = pcm.length && !app_closing ? run_stt((const float *)pcm.bytes, (int)(pcm.length / sizeof(float))) : nil;
+        stt_used = awake_or_not();
         if (app_closing) return;
         @synchronized(texts) { texts[@(ident)] = t ?: @""; }
         post(EV_STT, ident);
@@ -1340,7 +1361,8 @@ bool key_known(NSString *service) { return keys[service] != nil; }
 bool mac_has_key(const uint8_t *p, size_t n) { return key_known(str(p, n)); }
 static NSMutableURLRequest *request_with(NSString *url, NSString *secret) {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
-    r.assumesHTTP3Capable = YES;
+    // Vercel, which serves the relay, has no HTTP/3: trying it first made a new connection 126 ms slower.
+    r.assumesHTTP3Capable = !(bases[@"aius"] && [url hasPrefix:bases[@"aius"]]);
     [r setValue:[@"Bearer " stringByAppendingString:secret ?: @""] forHTTPHeaderField:@"Authorization"];
     [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
