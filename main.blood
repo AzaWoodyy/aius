@@ -37,6 +37,9 @@ const HTTP: u32 = 6
 const READY: u32 = 7
 
 const HIDDEN: u32 = 0
+const LISTENING: u32 = 1
+const CLEANING: u32 = 2
+const BLOCKED: u32 = 3
 const PASTED: u32 = 4
 
 /// The keyboard code in mac.m knows this value too. A press shorter than this keeps listening until the next press, for hands-free dictation.
@@ -115,10 +118,10 @@ fn App.start(mut a: App) needs { Mac } {
         Mac.audio_hold()
         if !Mac.audio_start() {
             Mac.log("microphone unavailable")
-            Mac.overlay(3)
+            Mac.overlay(BLOCKED)
             return
         }
-        Mac.overlay(1)
+        Mac.overlay(LISTENING)
         Mac.log("listening, microphone ready in ${Mac.now() - a.pressed} ms")
     }
     a.state = .Listening
@@ -138,7 +141,7 @@ fn App.finish(mut a: App) needs { Mac } {
     a.released = Mac.now()
     a.audio_ms = Mac.audio_ms()
     a.state = .Transcribing
-    if !a.offline { Mac.overlay(2) }
+    if !a.offline { Mac.overlay(CLEANING) }
     // A silent tail would make the speech model invent words.
     if cut.peak(levels_from(a.piece_ms)) > cut.SILENCE { a.piece(a.audio_ms) }
     a.maybe_clean()

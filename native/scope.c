@@ -171,7 +171,7 @@ const ScopeView *scope_advance(float dt, ScopeStage stage, float loudness, bool 
         trace_step(&s.trace[1], level * 0.85f, still);
         // While working the braid turns at the speed of the light running through it.
         follow(&s.turn, working, 0.25f);
-        if (working) s.flow += SPACING / PERIOD * STEP;
+        if (working) s.flow = fmodf(s.flow + SPACING / PERIOD * STEP, SPACING);
         float idle = 0.14f + 0.22f * s.trace[0].energy, turning = SPACING / PERIOD * 1.6f / view.width;
         if (!still) s.carrier = fmodf(s.carrier + STEP * TAU * (idle + (turning - idle) * s.turn), TAU);
         if (still) view.width = working ? WORK_WIDTH : LISTEN_WIDTH;

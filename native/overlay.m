@@ -195,8 +195,11 @@ void mac_overlay(uint32_t next) {
     }
     display.paused = next == BLOCKED;
     label.hidden = next != BLOCKED;
+    [CATransaction begin];
+    CATransaction.disableActions = YES;
     canvas.hidden = next == BLOCKED;
     if (next == BLOCKED) plate.frame = pill.contentView.bounds;
+    [CATransaction commit];
     if (next == LISTENING) {
         scope_restart();
         last = CACurrentMediaTime();

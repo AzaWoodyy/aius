@@ -44,7 +44,7 @@ static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:N
         [out appendString:@"\n"];
     }
     NSError *e = nil;
-    [NSFileManager.defaultManager createDirectoryAtPath:words_path().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSFileManager.defaultManager createDirectoryAtPath:words_path().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:nil];
     if (![out writeToFile:words_path() atomically:YES encoding:NSUTF8StringEncoding error:&e]) [NSApp presentError:e];
     else known = out;
 }
