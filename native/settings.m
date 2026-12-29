@@ -109,6 +109,7 @@ static NSString *when(NSDictionary *one) {
     NSString *editing; // the word being changed, or nil for a new one
     NSArray<Word *> *words;
     NSArray<NSDictionary *> *history, *found;
+    NSDictionary *history_file; // its date and size when last read
     Knob *erase;
     // Cleanup
     NSString *entering; // the service whose key is being typed
@@ -170,6 +171,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     [self heading:@"Dicter" at:112];
     Card *c = [self card:138 rows:@[ @56, @56, @56 ]];
     caps = [[Caps alloc] initWithFrame:NSMakeRect(0, 0, 190, 32)];
+    caps.accessibilityLabel = @"Raccourci";
     change = [self knob:@"Changer" look:LOOK_PUSH action:@selector(change)];
     change.accessibilityLabel = @"Changer le raccourci";
     shortcut_help = [self row:c at:0 height:56 title:@"Raccourci" help:@"" right:beside(@[ caps, change ], 12)];
@@ -179,6 +181,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     for (NSString *name in @[ @"1 appui", @"2 appuis", @"Jamais" ]) {
         Knob *k = [self knob:name look:LOOK_SEGMENT action:@selector(taps:)];
         k.tag = t.count == 2 ? 0 : (NSInteger)t.count + 1;
+        k.accessibilityLabel = [@"Mains libres : " stringByAppendingString:name];
         [t addObject:k];
     }
     taps = t;
@@ -331,6 +334,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
 /// Shows what is true now: files and permissions change outside this window.
 - (void)refresh {
     if (current == PAGE_GENERAL) {
+        shortcut_record_stop(); // any other control ends the recording
         caps.recording = NO;
         caps.keys = shortcut_caps();
         change.title = @"Changer";
@@ -355,7 +359,10 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
         add.enabled = !e;
         [table reloadData];
     } else if (current == PAGE_HISTORY) {
-        history = history_read();
+        NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:data_path(@"history.jsonl") error:nil];
+        NSDictionary *file = a ? @{@"date" : a.fileModificationDate, @"size" : @(a.fileSize)} : @{};
+        if (![file isEqual:history_file]) history = history_read();
+        history_file = file;
         [self search];
     }
 }
@@ -408,14 +415,21 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     [self edit:words[(NSUInteger)table.clickedRow]];
     [window makeFirstResponder:heard.field];
 }
+- (void)edit_row:(Knob *)k {
+    NSInteger r = [table rowForView:k];
+    if (r < 0) return;
+    [self edit:words[(NSUInteger)r]];
+    [window makeFirstResponder:heard.field];
+}
 /// Applies one change to the file as it is now, so an edit made elsewhere is kept.
 - (void)alter:(void (^)(NSMutableArray<Word *> *))apply {
     NSError *e = nil;
     NSMutableArray<Word *> *all = words_read(&e);
-    if (all) { apply(all); words_write(all, &e); }
-    if (!e) [self edit:nil];
+    BOOL saved = NO;
+    if (all) { apply(all); saved = words_write(all, &e); }
+    if (saved) [self edit:nil];
     [self refresh];
-    if (e) trouble.stringValue = e.localizedDescription;
+    if (!saved) trouble.stringValue = e.localizedDescription;
 }
 static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [all indexOfObjectPassingTest:^BOOL(Word *w, NSUInteger i, BOOL *stop) { return [w.name isEqual:name]; }] : NSNotFound; }
 - (void)add {
@@ -461,7 +475,8 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
     erase.enabled = history.count > 0;
     [table reloadData];
 }
-- (void)copy:(Knob *)k {
+// Not `copy:`, which the Edit menu would send here.
+- (void)copy_row:(Knob *)k {
     NSInteger r = [table rowForView:k];
     if (r < 0) return;
     [NSPasteboard.generalPasteboard clearContents];
@@ -501,11 +516,11 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
     [self show:PAGE_CLEANUP];
     key_save(service, typed, ^(NSString *why) {
         self->checking = NO;
-        if (![self->entering isEqual:service]) return; // the user went to another page
-        self->key_trouble = why;
+        BOOL here = [self->entering isEqual:service]; // or the user left the page meanwhile
+        if (here) self->key_trouble = why;
         if (!why) self->entering = nil;
-        [self show:PAGE_CLEANUP];
-        if (why) [self->window makeFirstResponder:self->key.field];
+        if (self->current == PAGE_CLEANUP) [self show:PAGE_CLEANUP];
+        if (here && why) [self->window makeFirstResponder:self->key.field];
     });
 }
 
@@ -524,9 +539,9 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
         x.toolTip = @"Supprimer";
         x.frame = NSMakeRect(INNER - 40, 9, 28, 28);
         [cell addSubview:x];
-        NSTextField *name = text(w.name, 13, NSFontWeightSemibold, ink());
-        [name sizeToFit];
-        name.frame = NSMakeRect(14, 14, fmin(name.frame.size.width, 220), 18);
+        Knob *name = [self knob:w.name look:LOOK_LINK action:@selector(edit_row:)];
+        name.accessibilityLabel = [@"Modifier " stringByAppendingString:w.name];
+        name.frame = NSMakeRect(12, 9, fmin(name.frame.size.width, 220), 28);
         [cell addSubview:name];
         // Tags from the right, as many as fit.
         NSArray<NSString *> *forms = heard_list(w.heard);
@@ -558,7 +573,7 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
         cell.toolTip = forms.count ? [NSString stringWithFormat:@"Entendu : %@", w.heard] : nil;
     } else {
         NSDictionary *one = found[(NSUInteger)r];
-        Knob *k = [self knob:@"Copier" look:LOOK_LINK action:@selector(copy:)];
+        Knob *k = [self knob:@"Copier" look:LOOK_LINK action:@selector(copy_row:)];
         k.frame = NSMakeRect(INNER - 70, 19, 58, 28);
         NSString *flat = [[one[@"clean"] componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] componentsJoinedByString:@" "];
         NSTextField *said = text(flat, 13, NSFontWeightRegular, ink()), *date = text(when(one), 12, NSFontWeightRegular, soft());
@@ -611,7 +626,7 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
         tabs = t;
         [window center];
     }
-    [self show:n];
+    if (!page || current != n) [self show:n]; // the same page keeps what is being typed
     [window makeKeyAndOrderFront:nil];
     [NSApp activate];
 }

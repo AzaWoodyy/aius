@@ -292,17 +292,22 @@ void mac_post(uint64_t ident, const uint8_t *u, size_t un, const uint8_t *k, siz
 void key_save(NSString *service, NSString *key, void (^done)(NSString *)) {
     // The key goes on a command line read by `security`, so it may hold nothing that ends a word there.
     if ([key rangeOfString:@"^[A-Za-z0-9._-]{8,512}$" options:NSRegularExpressionSearch].location == NSNotFound) { done(@"Cette clé n’a pas la bonne forme"); return; }
+    if (!bases[service]) { done(@"Service inconnu"); return; }
     [[web dataTaskWithRequest:request_with([bases[service] stringByAppendingString:@"/models"], key) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
         NSInteger status = ((NSHTTPURLResponse *)r).statusCode;
         NSString *why = e ? @"Pas de réponse du service, réessaie" : status == 401 || status == 403 ? @"Le service refuse cette clé" : status != 200 ? [NSString stringWithFormat:@"Le service répond %ld", (long)status] : nil;
-        if (!why) {
-            // Through standard input: arguments can be read by every program on the Mac.
-            security(@[ @"-i" ], [NSString stringWithFormat:@"add-generic-password -U -s %@ -a %@ -w %@\n", KEYCHAIN, service, key]);
-            if (![stored_key(service) isEqual:key]) why = @"Le trousseau n’a pas gardé la clé";
-        }
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!why) keys[service] = key;
-            done(why);
+        // Off the network queue, where a slow Keychain would hold back a dictation's answer.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *trouble = why;
+            if (!trouble) {
+                // Through standard input: arguments can be read by every program on the Mac.
+                security(@[ @"-i" ], [NSString stringWithFormat:@"add-generic-password -U -s %@ -a %@ -w %@\n", KEYCHAIN, service, key]);
+                if (![stored_key(service) isEqual:key]) trouble = @"Le trousseau n’a pas gardé la clé";
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!trouble) keys[service] = key;
+                done(trouble);
+            });
         });
     }] resume];
 }

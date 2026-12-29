@@ -42,7 +42,13 @@ static void raised(NSRect r, CGFloat radius, bool down) {
 static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSColor *c) {
     NSDictionary *a = @{NSFontAttributeName : [NSFont systemFontOfSize:size weight:weight], NSForegroundColorAttributeName : c};
     NSSize n = [s sizeWithAttributes:a];
-    [s drawAtPoint:NSMakePoint(round(NSMidX(r) - n.width / 2), round(NSMidY(r) - n.height / 2)) withAttributes:a];
+    if (n.width > r.size.width) {
+        NSMutableParagraphStyle *cut = [NSMutableParagraphStyle new];
+        cut.lineBreakMode = NSLineBreakByTruncatingTail;
+        NSMutableDictionary *b = [a mutableCopy];
+        b[NSParagraphStyleAttributeName] = cut;
+        [s drawInRect:NSMakeRect(r.origin.x, round(NSMidY(r) - n.height / 2), r.size.width, n.height) withAttributes:b];
+    } else [s drawAtPoint:NSMakePoint(round(NSMidX(r) - n.width / 2), round(NSMidY(r) - n.height / 2)) withAttributes:a];
 }
 
 @implementation Pane

@@ -98,6 +98,10 @@ static void on_key(NSEvent *e) {
         return;
     }
     if (current.key >= 0) return;
+    if (e.type != NSEventTypeFlagsChanged) { // a mouse button: ⌘-click or ⌃-click, when that key alone is the shortcut
+        if (held && current.side) { held = false; foreign = true; post(EV_CANCEL, 1); }
+        return;
+    }
     // The arrow keys raise the fn flag too, so it only counts when it is the shortcut.
     NSEventModifierFlags f = e.modifierFlags & (FOUR | current.mods);
     if (f == 0) foreign = false;
@@ -196,6 +200,6 @@ void shortcut_try(void) {
     // The system delivers other apps' keys only once Accessibility is granted, so this is retried until it is.
     if (ready || !AXIsProcessTrusted()) return;
     ready = true;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:m handler:^(NSEvent *e) { if (!recording) on_key(e); }];
+    [NSEvent addGlobalMonitorForEventsMatchingMask:m | NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown handler:^(NSEvent *e) { if (!recording) on_key(e); }];
     note(@"hotkey ready");
 }
