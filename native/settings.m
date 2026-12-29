@@ -8,6 +8,8 @@
 static const CGFloat WIDE = 580, TALL = 600, EDGE = 28, INNER = 524;
 /// Enough for years of dictations, and still read at once.
 static const NSUInteger HISTORY_BYTES = 8 << 20;
+/// Where each service lets its user create a key.
+static NSDictionary<NSString *, NSString *> *key_pages(void) { return @{@"groq" : @"https://console.groq.com/keys", @"cerebras" : @"https://cloud.cerebras.ai"}; }
 
 static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 
@@ -276,7 +278,7 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
     [self row:c at:0 height:60 title:@"Nettoyer le texte" help:@"Enlève les euh et les répétitions, remet la ponctuation" right:k];
     [self heading:@"Services" at:192];
     c = [self card:218 rows:@[ @60, @60 ]];
-    NSArray *services = @[ @"groq", @"cerebras" ], *names = @[ @"Groq", @"Cerebras" ], *help = @[ @"Utilisé en premier", @"Prend le relais si le premier tarde" ];
+    NSArray *services = @[ @"groq", @"cerebras" ], *names = @[ @"Groq", @"Cerebras" ], *help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
     key = nil;
     for (NSUInteger i = 0; i < 2; i++) {
         BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);
@@ -303,6 +305,13 @@ static Pane *beside(NSArray<NSView *> *views, CGFloat gap) {
         }
         NSTextField *line = [self row:c at:60 * i height:60 title:names[i] help:mine && key_trouble ? key_trouble : help[i] right:right];
         if (mine && key_trouble) line.textColor = rgb(0xf0b49e);
+        Knob *site = [self knob:known ? @"Console" : @"Créer une clé" look:LOOK_SITE action:@selector(open_site:)];
+        site.identifier = services[i];
+        site.accessibilityLabel = [NSString stringWithFormat:@"%@ %@ dans le navigateur", known ? @"Ouvrir la console" : @"Créer une clé", names[i]];
+        site.toolTip = key_pages()[services[i]];
+        CGFloat after = [names[i] sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13]}].width;
+        site.frameOrigin = NSMakePoint(16 + ceil(after) + 6, 60 * i + 11);
+        [c addSubview:site];
     }
     NSTextField *t = [NSTextField wrappingLabelWithString:@"Ta voix reste sur ce Mac. Seul le texte part vers ces services.\nSi aucun ne répond, le texte est collé sans nettoyage."];
     t.font = [NSFont systemFontOfSize:12];
@@ -511,6 +520,11 @@ static NSUInteger place(NSArray<Word *> *all, NSString *name) { return name ? [a
 
 // ---- cleanup ----
 - (void)cleanup:(Knob *)k { cleanup_set(k.state); }
+/// Opens the service's site. Without a key yet, the field waits for the one the user brings back.
+- (void)open_site:(Knob *)k {
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:key_pages()[k.identifier]]];
+    if (!key_known(k.identifier) && ![entering isEqual:k.identifier]) [self enter_key:k];
+}
 - (void)enter_key:(Knob *)k {
     if (checking) return;
     entering = k.identifier;

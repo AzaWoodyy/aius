@@ -31,6 +31,11 @@ static bool has(NSString*n){return [NSFileManager.defaultManager fileExistsAtPat
 #define OP NSEventModifierFlagOption
 #define CM NSEventModifierFlagCommand
 #define SH NSEventModifierFlagShift
+static NSURL*opened;@interface NSWorkspace (T)
+@end
+@implementation NSWorkspace (T)
+-(BOOL)fake_open:(NSURL*)u{opened=u;return YES;}
+@end
 int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];dir=@(v[2]);ev=[NSMutableArray new];ks=[NSMutableSet setWithObjects:@"groq",@"cerebras",nil];
  NSString*dom=NSProcessInfo.processInfo.processName;[NSUserDefaults.standardUserDefaults removePersistentDomainForName:dom];
  [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];[NSApp finishLaunching];overlay_make();shortcut_try();
@@ -74,7 +79,7 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
   CFMachPortInvalidate(o);}
  [ch performClick:nil];key(0,96,[NSString stringWithFormat:@"%C",(unichar)NSF5FunctionKey]);ck("F5 alone",[C() isEqual:@"F5"]);
  loaded=false;name=nil;ck("kept after a restart",[C() isEqual:@"F5"]);
- [ch performClick:nil];mod(CT,59);mod(CT|OP,58);mod(0,58);ck("back to ctrl+opt",[C() isEqual:@"⌃+⌥"]&&hot==NULL);evs();
+ [ch performClick:nil];mod(CT,59);mod(CT|OP,58);mod(0,58);if(![C() isEqual:@"⌃+⌥"])printf("     got %s, recording %d stale %d, real modifiers %llx\n",C().UTF8String,recording,stale,CGEventSourceFlagsState(1));ck("back to ctrl+opt",[C() isEqual:@"⌃+⌥"]&&hot==NULL);evs();
  [btn(@"1 appui") performClick:nil];
  [ch performClick:nil];mod(OP,58);key(OP,49,@" ");mod(0,58);evs();[ch performClick:nil];ck("recording frees the hot key",hot==NULL);[btn(@"Points") performClick:nil];ck("a click elsewhere ends the recording and brings the shortcut back",!recording&&hot!=NULL&&[C() isEqual:@"⌥+Espace"]);[btn(@"Soie") performClick:nil];
  [ch performClick:nil];mod(CT,59);mod(CT|OP,58);mod(0,58);evs();
@@ -93,7 +98,10 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  [btn(@"Tout effacer…") performClick:nil];run(.5);ck("asks first",W.attachedSheet&&has(@"history.jsonl"));[W endSheet:W.attachedSheet returnCode:NSAlertSecondButtonReturn];run(.5);ck("no keeps all",has(@"history.jsonl"));
  [btn(@"Tout effacer…") performClick:nil];run(.5);[W endSheet:W.attachedSheet returnCode:NSAlertFirstButtonReturn];run(.6);ck("yes erases",!has(@"history.jsonl")&&says(@"apparaîtront"));
  [btn(@"Nettoyage") performClick:nil];shot("cleanup");[btn(@"Nettoyer le texte") performClick:nil];ck("cleanup off",!cl);
- [ks removeObject:@"cerebras"];[btn(@"Nettoyage") performClick:nil];[btn(@"Ajouter la clé Cerebras") performClick:nil];fld(@"Colle").stringValue=@"nope";[btn(@"Enregistrer") performClick:nil];ck("checking",btn(@"Vérification…")&&!btn(@"Vérification…").enabled);run(.4);shot("key-refused");ck("refused key",says(@"refuse cette clé"));
+ method_exchangeImplementations(class_getInstanceMethod(NSWorkspace.class,@selector(openURL:)),class_getInstanceMethod(NSWorkspace.class,@selector(fake_open:)));
+ [btn(@"Ouvrir la console Groq dans le navigateur") performClick:nil];ck("the console opens and the key stays",[opened.absoluteString isEqual:@"https://console.groq.com/keys"]&&!fld(@"Colle"));
+ [ks removeObject:@"cerebras"];[btn(@"Nettoyage") performClick:nil];shot("cleanup-no-key");[btn(@"Créer une clé Cerebras dans le navigateur") performClick:nil];ck("without a key, the site opens and the field waits",[opened.host isEqual:@"cloud.cerebras.ai"]&&fld(@"Colle"));shot("key-entry");
+ [btn(@"Nettoyage") performClick:nil];fld(@"Colle").stringValue=@"nope";[btn(@"Enregistrer") performClick:nil];ck("checking",btn(@"Vérification…")&&!btn(@"Vérification…").enabled);run(.4);shot("key-refused");ck("refused key",says(@"refuse cette clé"));
  fld(@"Colle").stringValue=@"good";[btn(@"Enregistrer") performClick:nil];run(.4);ck("key kept",[ks containsObject:@"cerebras"]&&!fld(@"Colle"));
  [ks removeObject:@"groq"];[btn(@"Nettoyage") performClick:nil];[btn(@"Ajouter la clé Groq") performClick:nil];fld(@"Colle").stringValue=@"good";[btn(@"Enregistrer") performClick:nil];[btn(@"Général") performClick:nil];[btn(@"Nettoyage") performClick:nil];run(.4);ck("page left during the check shows the key",!says(@"Aucune clé"));
  [btn(@"Dictionnaire") performClick:nil];fld(@"Mot").stringValue=@"Demi";settings_open(PAGE_DICTIONARY);ck("opening again keeps what is typed",[fld(@"Mot").stringValue isEqual:@"Demi"]);

@@ -27,7 +27,8 @@ NSTextField *text(NSString *s, CGFloat size, NSFontWeight weight, NSColor *color
 @property(nonatomic) BOOL recording;
 @end
 
-typedef enum { LOOK_PUSH, LOOK_CHROME, LOOK_LINK, LOOK_SWITCH, LOOK_SEGMENT, LOOK_TAB, LOOK_WAVE } Look;
+/// `LOOK_SITE` is a small link that leaves for the browser.
+typedef enum { LOOK_PUSH, LOOK_CHROME, LOOK_LINK, LOOK_SITE, LOOK_SWITCH, LOOK_SEGMENT, LOOK_TAB, LOOK_WAVE } Look;
 /// Every button of the window. It stays a real NSButton, for the keyboard and VoiceOver.
 @interface Knob : NSButton
 @property(nonatomic) Look look;

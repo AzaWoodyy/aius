@@ -137,6 +137,7 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
 - (NSSize)intrinsicContentSize {
     CGFloat w = [self.title sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold]}].width;
     if (self.look == LOOK_SWITCH) return NSMakeSize(38, 22);
+    if (self.look == LOOK_SITE) return NSMakeSize(ceil([self.title sizeWithAttributes:@{NSFontAttributeName : [NSFont systemFontOfSize:12]}].width) + 24, 20);
     return NSMakeSize(ceil(w) + (self.look == LOOK_LINK ? 8 : 24), self.look == LOOK_SEGMENT ? 28 : self.look == LOOK_CHROME ? 34 : 28);
 }
 - (CGFloat)corner { return self.look == LOOK_SWITCH ? 11 : self.look == LOOK_WAVE ? 12 : self.look == LOOK_TAB ? 10 : 7; }
@@ -162,6 +163,14 @@ static void print(NSString *s, NSRect r, CGFloat size, NSFontWeight weight, NSCo
             [i drawInRect:NSMakeRect(round(NSMidX(b) - i.size.width / 2), round(NSMidY(b) - i.size.height / 2), i.size.width, i.size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
         } else print(self.title, b, 13, NSFontWeightMedium, down ? soft() : ink());
         break;
+    case LOOK_SITE: {
+        NSColor *c = down ? ink() : rgb(0xb9c6dd);
+        print(self.title, NSMakeRect(4, 0, b.size.width - 24, b.size.height), 12, NSFontWeightRegular, c);
+        NSImage *i = [[NSImage imageWithSystemSymbolName:@"arrow.up.forward.square" accessibilityDescription:nil]
+            imageWithSymbolConfiguration:[[NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightRegular] configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:c]]];
+        [i drawInRect:NSMakeRect(NSMaxX(b) - 4 - i.size.width, round(NSMidY(b) - i.size.height / 2), i.size.width, i.size.height) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
+        break;
+    }
     case LOOK_SWITCH: {
         sunken(b, 11);
         CGContextRef c = NSGraphicsContext.currentContext.CGContext;
