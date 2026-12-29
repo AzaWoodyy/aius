@@ -1,5 +1,6 @@
 // The pill at the bottom of the screen: a wave that follows the voice, then takes colour while the text is cleaned.
 #import <ApplicationServices/ApplicationServices.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #include <math.h>
 #include <simd/simd.h>
@@ -17,6 +18,67 @@ static CALayer *plate, *canvas;
 static CADisplayLink *display;
 static uint32_t state;
 static double last;
+
+static float glow_lut[4097];
+static bool glow_lut_ready;
+static simd_float4 *px_buf;
+static int surf_cols, surf_rows, surf_idx;
+static IOSurfaceRef surfs[2];
+static CGFloat cached_scale, cached_plate_w = -1;
+
+static void init_glow_lut(void) {
+    if (glow_lut_ready) return;
+    glow_lut_ready = true;
+    for (int i = 0; i <= 4096; i++) {
+        float d = (float)i * (11.0f / 4096.0f);
+        glow_lut[i] = 0.26f * expf(-d * d / 7.0f) + 0.12f * expf(-d * d / 34.0f);
+    }
+}
+static inline float lut_glow(float d) {
+    float idx = d * (4096.0f / 11.0f);
+    int i = (int)idx;
+    if (i >= 4096) return glow_lut[4096];
+    float f = idx - i;
+    return glow_lut[i] + (glow_lut[i + 1] - glow_lut[i]) * f;
+}
+
+static IOSurfaceRef make_surface(int cols, int rows) {
+    NSDictionary *props = @{
+        (id)kIOSurfaceWidth : @(cols),
+        (id)kIOSurfaceHeight : @(rows),
+        (id)kIOSurfaceBytesPerElement : @4,
+        (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
+    };
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+    if (s) {
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CFPropertyListRef name = CGColorSpaceCopyName(cs);
+        if (name) { IOSurfaceSetValue(s, kIOSurfaceColorSpace, name); CFRelease(name); }
+        CGColorSpaceRelease(cs);
+    }
+    return s;
+}
+
+static void release_surfaces(void) {
+    for (int i = 0; i < 2; i++) {
+        if (surfs[i]) { CFRelease(surfs[i]); surfs[i] = NULL; }
+    }
+    free(px_buf);
+    px_buf = NULL;
+    surf_cols = surf_rows = surf_idx = 0;
+}
+
+static bool ensure_surfaces(int cols, int rows) {
+    if (surf_cols == cols && surf_rows == rows && surfs[0] && surfs[1] && px_buf) return true;
+    release_surfaces();
+    px_buf = calloc((size_t)(cols * rows), sizeof *px_buf);
+    surfs[0] = make_surface(cols, rows);
+    surfs[1] = make_surface(cols, rows);
+    if (!px_buf || !surfs[0] || !surfs[1]) { release_surfaces(); return false; }
+    surf_cols = cols;
+    surf_rows = rows;
+    return true;
+}
 
 static NSString *const STYLE = @"vague";
 bool overlay_dots(void) { return [[NSUserDefaults.standardUserDefaults stringForKey:STYLE] isEqual:@"points"]; }
@@ -42,14 +104,18 @@ void overlay_make(void) {
     pill.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary | NSWindowCollectionBehaviorStationary;
     NSView *v = pill.contentView;
     v.wantsLayer = YES;
+    init_glow_lut();
+    NSDictionary *no_anim = @{@"contents" : NSNull.null, @"bounds" : NSNull.null, @"position" : NSNull.null, @"hidden" : NSNull.null};
     plate = [CALayer layer];
     plate.backgroundColor = [NSColor colorWithWhite:0.06 alpha:0.95].CGColor;
     plate.cornerRadius = HEIGHT / 2;
     plate.borderWidth = 1;
     plate.borderColor = [NSColor colorWithWhite:1 alpha:0.14].CGColor;
     plate.frame = v.bounds;
+    plate.actions = no_anim;
     canvas = [CALayer layer];
     canvas.frame = v.bounds;
+    canvas.actions = no_anim;
     [v.layer addSublayer:plate];
     [v.layer addSublayer:canvas];
     label = [NSTextField labelWithString:@"Micro bloqué"];
@@ -81,6 +147,8 @@ static simd_float3 tint(const ScopeView *w, float x, float light, bool still) {
 }
 
 static void draw_silk(const ScopeView *w, simd_float4 *px, int cols, int rows, float scale, bool still) {
+    init_glow_lut();
+    float inv_scale = 1.0f / scale, half_r = rows * 0.5f;
     for (int k = 1; k >= 0; k--) {
         float y[SCOPE_SAMPLES], thick = k ? 0.75f : 1, strength = k ? 0.5f : 1;
         // A short average removes corners that the dots never show.
@@ -94,18 +162,24 @@ static void draw_silk(const ScopeView *w, simd_float4 *px, int cols, int rows, f
             y[i] = sum / n * SCOPE_PITCH * ZOOM;
         }
         for (int c = 0; c < cols; c++) {
-            float x = ((c + 0.5f) - cols / 2.0f) / scale / ZOOM, at = (x / SCOPE_PITCH + (SCOPE_COLS - 1) / 2.0f) * 3;
+            float x = ((c + 0.5f) - cols * 0.5f) * inv_scale / ZOOM, at = (x / SCOPE_PITCH + (SCOPE_COLS - 1) * 0.5f) * 3;
             if (at < 0 || at >= SCOPE_SAMPLES - 1) continue;
             int i = (int)at;
             float light = simd_min(1.0f, simd_mix(w->light[k][i], w->light[k][i + 1], at - i));
-            float alpha = strength * ramp(4, 30, w->width / 2 - fabsf(x)) * simd_min(1.0f, 0.45f + 0.75f * light) * (state == PASTED ? ramp(0, 0.05f, light) : 1);
+            float alpha = strength * ramp(4, 30, w->width * 0.5f - fabsf(x)) * simd_min(1.0f, 0.45f + 0.75f * light) * (state == PASTED ? ramp(0, 0.05f, light) : 1);
             if (alpha < 0.004f) continue;
             float middle = simd_mix(y[i], y[i + 1], at - i), slope = (y[i + 1] - y[i]) * 3 / (SCOPE_PITCH * ZOOM), lean = 1 / sqrtf(1 + slope * slope);
             simd_float3 color = tint(w, x, light, still);
-            for (int r = 0; r < rows; r++) {
-                float d = fabsf((rows / 2.0f - (r + 0.5f)) / scale - middle) * lean;
+            float r_center = half_r - middle * scale - 0.5f;
+            float r_span = (11.0f / lean) * scale + 1.0f;
+            int r0 = (int)floorf(r_center - r_span);
+            int r1 = (int)ceilf(r_center + r_span);
+            if (r0 < 0) r0 = 0;
+            if (r1 >= rows) r1 = rows - 1;
+            for (int r = r0; r <= r1; r++) {
+                float d = fabsf((half_r - (r + 0.5f)) * inv_scale - middle) * lean;
                 if (d > 11) continue;
-                float line = simd_clamp((thick - d) * scale + 0.5f, 0.0f, 1.0f), glow = 0.26f * expf(-d * d / 7) + 0.12f * expf(-d * d / 34);
+                float line = simd_clamp((thick - d) * scale + 0.5f, 0.0f, 1.0f), glow = lut_glow(d);
                 px[r * cols + c] = over(px[r * cols + c], color, alpha * simd_max(line, glow));
             }
         }
@@ -117,7 +191,8 @@ static void draw_dots(const ScopeView *w, simd_float4 *px, int cols, int rows, f
     for (int n = 0; n < SCOPE_ROWS * SCOPE_COLS; n++) {
         float x = (n % SCOPE_COLS - (SCOPE_COLS - 1) / 2.0f) * SCOPE_PITCH, y = (n / SCOPE_COLS - (SCOPE_ROWS - 1) / 2.0f) * SCOPE_PITCH;
         // Dots near the pill's edge fade, so its round ends stay clean.
-        float inside = fabsf(x) > half_w ? 0 : ramp(1.4f, 4.6f, 13 - hypotf(simd_max(0.0f, fabsf(x) - (half_w - 13)), y));
+        float ex = simd_max(0.0f, fabsf(x) - (half_w - 13));
+        float inside = fabsf(x) > half_w ? 0 : ramp(1.4f, 4.6f, 13 - sqrtf(ex * ex + y * y));
         if (inside <= 0) continue;
         float power = simd_max(1e-5f, w->power[n]), fresh = w->fresh[n];
         float unlit = 0.07f * (1 - 0.7f * ramp(0.35f, 0.95f, fabsf(y) / 13)) * (0.5f + 0.5f * simd_max(w->live, w->cool)) * w->grid;
@@ -125,12 +200,17 @@ static void draw_dots(const ScopeView *w, simd_float4 *px, int cols, int rows, f
         float radius = (0.25f + 0.17f * powf(power, 0.6f)) * (1 - 0.18f * (1 - fresh) * ramp(0.03f, 0.2f, power)) * pitch;
         simd_float3 color = tint(w, x, power * power, still);
         float cx = cols / 2.0f + x * ZOOM * scale, cy = rows / 2.0f + y * ZOOM * scale, reach = 2 * radius + 1;
-        for (int r = (int)simd_max(0.0f, cy - reach); r < simd_min((float)rows, cy + reach); r++)
-            for (int c = (int)simd_max(0.0f, cx - reach); c < simd_min((float)cols, cx + reach); c++) {
-                float d = hypotf(c + 0.5f - cx, r + 0.5f - cy);
+        int r0 = (int)simd_max(0.0f, cy - reach), r1 = (int)simd_min((float)rows, cy + reach);
+        int c0 = (int)simd_max(0.0f, cx - reach), c1 = (int)simd_min((float)cols, cx + reach);
+        for (int r = r0; r < r1; r++) {
+            float dy = r + 0.5f - cy;
+            for (int c = c0; c < c1; c++) {
+                float dx = c + 0.5f - cx;
+                float d = sqrtf(dx * dx + dy * dy);
                 float a = simd_max(alpha * simd_clamp(radius - d + 0.5f, 0.0f, 1.0f), halo * simd_clamp(2 * radius - d + 0.5f, 0.0f, 1.0f));
                 if (a > 0) px[r * cols + c] = over(px[r * cols + c], color, a);
             }
+        }
     }
 }
 
@@ -169,15 +249,43 @@ static void overlay_frame(double t) {
     ScopeStage stage = state == LISTENING ? SCOPE_VOICE : state == PASTED ? SCOPE_DONE : SCOPE_WORK;
     const ScopeView *w = scope_advance((float)(t - last), stage, state == LISTENING ? audio_loudness() : -120, dots, still);
     last = t;
-    CGFloat scale = pill.backingScaleFactor, width = fmin(WIDTH, w->width * ZOOM);
-    [CATransaction begin];
-    CATransaction.disableActions = YES;
-    plate.frame = CGRectMake((WIDTH - width) / 2, 0, width, HEIGHT);
-    CGImageRef image = draw(w, (float)scale, dots, still);
-    canvas.contentsScale = scale;
-    canvas.contents = (__bridge id)image;
-    CGImageRelease(image);
-    [CATransaction commit];
+    CGFloat scale = pill.backingScaleFactor > 0 ? pill.backingScaleFactor : 2.0;
+    CGFloat width = fmin(WIDTH, w->width * ZOOM);
+    if (fabs(width - cached_plate_w) > 0.05) {
+        plate.frame = CGRectMake((WIDTH - width) / 2, 0, width, HEIGHT);
+        cached_plate_w = width;
+    }
+    if (scale != cached_scale) {
+        canvas.contentsScale = scale;
+        cached_scale = scale;
+    }
+    int cols = (int)(WIDTH * scale), rows = (int)(HEIGHT * scale);
+    if (ensure_surfaces(cols, rows)) {
+        memset(px_buf, 0, (size_t)(cols * rows) * sizeof *px_buf);
+        (dots ? draw_dots : draw_silk)(w, px_buf, cols, rows, (float)scale, still);
+        IOSurfaceRef s = surfs[surf_idx];
+        surf_idx ^= 1;
+        IOSurfaceLock(s, 0, NULL);
+        uint8_t *base = (uint8_t *)IOSurfaceGetBaseAddress(s);
+        size_t stride = IOSurfaceGetBytesPerRow(s);
+        for (int r = 0; r < rows; r++) {
+            uint8_t *dst = base + (size_t)r * stride;
+            const simd_float4 *src = px_buf + r * cols;
+            for (int c = 0; c < cols; c++) {
+                simd_uchar4 u = simd_uchar(src[c] * 255.0f + 0.5f);
+                dst[c * 4 + 0] = u.z;
+                dst[c * 4 + 1] = u.y;
+                dst[c * 4 + 2] = u.x;
+                dst[c * 4 + 3] = u.w;
+            }
+        }
+        IOSurfaceUnlock(s, 0, NULL);
+        canvas.contents = (__bridge id)s;
+    } else {
+        CGImageRef image = draw(w, (float)scale, dots, still);
+        canvas.contents = (__bridge id)image;
+        CGImageRelease(image);
+    }
 }
 
 static void leave(double seconds, double delay, uint64_t mine, const uint64_t *turn) {
@@ -188,6 +296,7 @@ static void leave(double seconds, double delay, uint64_t mine, const uint64_t *t
                                 if (mine != *turn) return;
                                 display.paused = YES;
                                 canvas.contents = nil;
+                                release_surfaces();
                                 [pill orderOut:nil];
                             }];
     });
@@ -282,11 +391,11 @@ void mac_overlay(uint32_t next) {
     display.paused = notice;
     label.hidden = !notice;
     if (notice) label.stringValue = next == MODEL_MISSING ? @"Modèle absent" : next == LOADING ? @"Chargement…" : @"Micro bloqué";
-    [CATransaction begin];
-    CATransaction.disableActions = YES;
+    if (notice) {
+        plate.frame = pill.contentView.bounds;
+        cached_plate_w = WIDTH;
+    }
     canvas.hidden = notice;
-    if (notice) plate.frame = pill.contentView.bounds;
-    [CATransaction commit];
     if (next == LISTENING) {
         scope_restart();
         last = CACurrentMediaTime();

@@ -10,7 +10,7 @@ Package {
             c_flags: ["-O2", "-std=c23", "-fobjc-arc"]
             lib_dirs: ["vendor/lib"]
             libs: ["transcribe", "ggml", "ggml-cpu", "ggml-metal", "ggml-base", "c++"]
-            frameworks: ["AppKit", "AudioToolbox", "AVFoundation", "Accelerate", "CoreAudio", "Foundation", "IOKit", "Metal", "MetalKit", "QuartzCore", "CoreGraphics", "ApplicationServices", "Carbon", "ServiceManagement"]
+            frameworks: ["AppKit", "AudioToolbox", "AVFoundation", "Accelerate", "CoreAudio", "Foundation", "IOKit", "IOSurface", "Metal", "MetalKit", "QuartzCore", "CoreGraphics", "ApplicationServices", "Carbon", "ServiceManagement"]
         }
     }
 }

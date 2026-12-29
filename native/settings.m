@@ -1192,6 +1192,19 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
     return YES;
 }
 - (void)windowDidBecomeKey:(NSNotification *)n { [self refresh]; }
+static Settings *settings;
+
+- (void)windowWillClose:(NSNotification *)n {
+    (void)n;
+    shortcut_record_stop();
+    if (contrast_obs) {
+        [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:contrast_obs];
+        contrast_obs = nil;
+    }
+    window.delegate = nil;
+    if (settings == self) settings = nil;
+}
+
 - (void)windowDidResignKey:(NSNotification *)n {
     if (current != PAGE_GENERAL || !caps.recording) return;
     [self refresh];
@@ -1236,7 +1249,6 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
 }
 @end
 
-static Settings *settings;
 void settings_open(NSInteger n) {
     if (!settings) settings = [Settings new];
     [settings open:n];
@@ -1261,7 +1273,13 @@ void settings_refresh(void) {
     poll = nil;
 }
 
-- (void)windowWillClose:(NSNotification *)n { [self stop_poll]; }
+static Welcome *welcome;
+- (void)windowWillClose:(NSNotification *)n {
+    (void)n;
+    [self stop_poll];
+    window.delegate = nil;
+    if (welcome == self) welcome = nil;
+}
 
 - (void)textDidChange:(NSNotification *)n {
     placeholder.hidden = sandbox.string.length > 0;
@@ -1486,7 +1504,6 @@ void settings_refresh(void) {
 }
 @end
 
-static Welcome *welcome;
 void welcome_open(void) {
     if (!welcome) welcome = [Welcome new];
     [welcome open];
