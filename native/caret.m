@@ -149,7 +149,7 @@ static void run_caret_probe(uint64_t session, uint64_t probe, bool text, pid_t f
     os_unfair_lock_lock(&caret_lock);
     bool stale = (caret_cache.probe != probe);
     os_unfair_lock_unlock(&caret_lock);
-    if (stale) return;
+    if (stale || front_pid <= 0 || front_pid == getpid()) return;
 
     AXUIElementRef sys = AXUIElementCreateSystemWide();
     static dispatch_once_t ax_timeout_once;
@@ -314,7 +314,8 @@ void mac_caret_probe(uint64_t session, bool text) {
     os_unfair_lock_lock(&caret_lock);
     caret_cache.password = sec || (caret_cache.session == session && caret_cache.password);
     sec = caret_cache.password;
-    bool should_probe = !sec && trusted && pid > 0 && pid != getpid();
+    // Even with no field to read: it waits its turn behind a probe that may be reading a password.
+    bool should_probe = !sec && trusted;
     dispatch_semaphore_t sem = should_probe ? dispatch_semaphore_create(0) : nil;
     caret_cache.session = session;
     uint64_t probe = ++caret_cache.probe;
@@ -342,9 +343,8 @@ void mac_caret_probe(uint64_t session, bool text) {
 
 bool caret_last_secure(void) {
     if (IsSecureEventInputEnabled()) return true;
-    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
     os_unfair_lock_lock(&caret_lock);
-    bool sec = (caret_cache.front_pid == pid && (!caret_cache.secure_known || caret_cache.secure));
+    bool sec = (caret_cache.session && (!caret_cache.secure_known || caret_cache.secure));
     os_unfair_lock_unlock(&caret_lock);
     return sec;
 }
