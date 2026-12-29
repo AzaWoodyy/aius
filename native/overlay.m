@@ -5,7 +5,7 @@
 #include "native.h"
 #include "scope.h"
 
-enum { HIDDEN, LISTENING, CLEANING, BLOCKED, PASTED };
+enum { HIDDEN, LISTENING, CLEANING, BLOCKED, PASTED, MODEL_MISSING, LOADING };
 static const CGFloat WIDTH = 152, HEIGHT = 36;
 /// The wave is drawn larger than its model.
 static const float ZOOM = 1.35f;
@@ -190,7 +190,7 @@ static void leave(double seconds, double delay, uint64_t mine, const uint64_t *t
     });
 }
 
-// 0 hidden, 1 listening, 2 cleaning, 3 microphone refused, 4 text pasted.
+// 0 hidden, 1 listening, 2 cleaning, 3 microphone refused, 4 text pasted, 5 model missing, 6 loading.
 void mac_overlay(uint32_t next) {
     static uint64_t turn;
     uint64_t mine = ++turn;
@@ -207,12 +207,14 @@ void mac_overlay(uint32_t next) {
         leave(0.12, 0.2, mine, &turn);
         return;
     }
-    display.paused = next == BLOCKED;
-    label.hidden = next != BLOCKED;
+    bool notice = next == BLOCKED || next == MODEL_MISSING || next == LOADING;
+    display.paused = notice;
+    label.hidden = !notice;
+    if (notice) label.stringValue = next == MODEL_MISSING ? @"Modèle absent" : next == LOADING ? @"Chargement…" : @"Micro bloqué";
     [CATransaction begin];
     CATransaction.disableActions = YES;
-    canvas.hidden = next == BLOCKED;
-    if (next == BLOCKED) plate.frame = pill.contentView.bounds;
+    canvas.hidden = notice;
+    if (notice) plate.frame = pill.contentView.bounds;
     [CATransaction commit];
     if (next == LISTENING) {
         scope_restart();
@@ -221,7 +223,7 @@ void mac_overlay(uint32_t next) {
     NSRect s = NSScreen.mainScreen.visibleFrame;
     [pill setFrameOrigin:NSMakePoint(NSMidX(s) - WIDTH / 2, NSMinY(s) + 24)];
     [NSAnimationContext runAnimationGroup:^(NSAnimationContext *c) { c.duration = 0; pill.animator.alphaValue = 1; }];
-    if (next != BLOCKED) overlay_frame(CACurrentMediaTime());
+    if (!notice) overlay_frame(CACurrentMediaTime());
     [pill orderFrontRegardless];
-    if (next == BLOCKED) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (mine == turn) mac_overlay(HIDDEN); });
+    if (notice) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (mine == turn) mac_overlay(HIDDEN); });
 }
