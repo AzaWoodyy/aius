@@ -1,0 +1,9 @@
+Package {
+    name: "aius"
+    version: "0.1.0"
+    entry: "aius.main"
+    ffi: Ffi {
+        symbols: ["mac_*"]
+        macos: Link { c_sources: ["native/fake.c"], include_dirs: ["native"], c_flags: ["-O1", "-std=c23"], lib_dirs: [], libs: [], frameworks: [] }
+    }
+}
