@@ -23,12 +23,14 @@ fn is_word_scalar(c: u32) -> bool {
 
 fn is_no_leading_space_after(c: u32) -> bool {
     is_space(c) || c == '(' || c == '[' || c == '{' || c == '\'' || c == 0x2019 || c == 0x2018 || c == 0x201C || c == 0x00AB ||
-    c == '/' || c == '\\' || c == '-' || c == '@' || c == '#' || c == '=' || c == '_' || c == '$' || c == '~'
+    c == '/' || c == '\\' || c == '-' || c == '@' || c == '=' || c == '_' || c == '~'
 }
 
 fn is_sentence_break(c: u32) -> bool {
     c == '.' || c == '!' || c == '?' || c == ':' || c == '\n' || c == '\r' || c == 0x2026 || c == 0x00AB || c == 0x201C
 }
+
+fn is_quote_sentence_end(c: u32) -> bool { c == '.' || c == '!' || c == '?' || c == 0x2026 }
 
 fn is_zero_width(c: u32) -> bool { c == 0x200B || c == 0x200C || c == 0x200D || c == 0xFEFF }
 
@@ -56,12 +58,57 @@ fn current_line(before: str) -> str {
     before[start..before.len()].clone()
 }
 
-/// True when a symmetric delimiter (`"` or `` ` ``) has an odd count on the current line, meaning the last one opens a span.
-fn is_open_sym(before: str, delim: u32) -> bool {
-    let line = current_line(before)
-    let count: u64 = 0
-    for c in line.chars() { if c == delim { count += 1 } }
-    count % 2 == 1
+/// Scalar immediately before the last occurrence of `delim` on the current line.
+/// Returns `found = false` if `delim` does not appear on the current line.
+@derive(Copy)
+struct SymPrev { found: bool, prev: Option<u32> }
+
+fn prev_before_last_sym(s: str, delim: u32) -> SymPrev {
+    let line = current_line(s)
+    let found = false
+    let prev: Option<u32> = .None
+    let last_prev: Option<u32> = .None
+    for c in line.chars() {
+        if c == delim {
+            found = true
+            last_prev = prev
+        }
+        prev = .Some(c)
+    }
+    SymPrev { found, prev: last_prev }
+}
+
+/// Decides whether the last `"` or `` ` `` on the current line opens a span, immune to 32-char window truncation.
+fn is_open_sym(s: str, delim: u32) -> bool {
+    let sp = prev_before_last_sym(s, delim)
+    if !sp.found { return false }
+    match sp.prev {
+        .None => true
+        .Some(p) => is_space(p) || p == '(' || p == '[' || p == '{' || p == '=' || p == ':' || p == ',' || p == '/' || p == '-'
+    }
+}
+
+/// True when `s` ends with a delimiter or prefix glyph that must glue directly to a following word.
+fn ends_no_space(s: str) -> bool {
+    let prev: Option<u32> = .None
+    let last: Option<u32> = .None
+    for c in s.chars() {
+        prev = last
+        last = .Some(c)
+    }
+    match last {
+        .None => true
+        .Some(b) => {
+            if b == '"' || b == '`' { return is_open_sym(s, b) }
+            if b == '$' || b == '#' {
+                return match prev {
+                    .None => true
+                    .Some(p) => !is_word_scalar(p)
+                }
+            }
+            is_no_leading_space_after(b)
+        }
+    }
 }
 
 fn first_scalar(s: str) -> Option<u32> {
@@ -211,7 +258,12 @@ fn is_line_prefix(before: str, kind: AppKind) -> bool {
 fn is_mid_sentence(before: str, kind: AppKind) -> bool {
     if is_line_prefix(before, kind) { return false }
     if last_non_hspace(before) is .Some(c) {
-        if c == '"' { return !is_open_sym(before, '"') }
+        if c == '"' {
+            if is_open_sym(before, '"') { return false }
+            let sp = prev_before_last_sym(before, '"')
+            if sp.prev is .Some(p) { if is_quote_sentence_end(p) { return false } }
+            return true
+        }
         !is_sentence_break(c)
     } else { false }
 }
@@ -290,16 +342,12 @@ pub fn stitch(before: str, after: str, kind: AppKind, user_names: [aius.names.Na
     if kind == .Terminal || kind == .Code { t = normalize_dev_typography(t) }
     if should_drop_period(bef, aft, kind, t) { t = t[0..t.len() - 1].clone() }
     if is_mid_sentence(bef, kind) && !keep_capital(t, user_names) { t = lower_first(t) }
-    let need_lead = if last_scalar(bef) is .Some(b) {
+    let need_lead = if !bef.is_empty() {
         let starts_punct = if first_scalar(t) is .Some(fc) { fc == ',' || fc == '.' || fc == ')' || fc == ']' || fc == '}' } else { false }
-        let open_quote = (b == '"' || b == '`') && is_open_sym(bef, b)
-        !open_quote && !is_no_leading_space_after(b) && !starts_punct
+        !ends_no_space(bef) && !starts_punct
     } else { false }
     let need_trail = if first_scalar(aft) is .Some(a) {
-        let ends_open = if last_scalar(t) is .Some(lc) {
-            ((lc == '"' || lc == '`') && is_open_sym(t, lc)) || is_no_leading_space_after(lc)
-        } else { true }
-        is_word_scalar(a) && !ends_open
+        is_word_scalar(a) && !ends_no_space(t)
     } else { false }
     if !need_lead && !need_trail { return t }
     let out = ""
@@ -404,12 +452,21 @@ test "shell path arguments, glue chars, symmetric quotes, prompts, and zero-widt
     assert stitch("peut-", "", .Prose, none, "Être.") == "être."
     assert stitch("$", "", .Terminal, none, "HOME") == "HOME"
     assert stitch("user_", "", .Code, none, "Id.") == "id."
-    // S3: symmetric quotes and backticks distinguish open vs closed by line parity.
+    // S3: symmetric quotes and backticks distinguish open vs closed even under 32-char truncation.
     assert stitch("Utilise `foo` ", "", .Prose, none, "Dans le code.") == "dans le code."
     assert stitch("Il a dit \"oui\"", "", .Prose, none, "Et il part.") == " et il part."
+    assert stitch("viendrai demain matin avec toi\"", "", .Prose, none, "Et il part.") == " et il part."
+    assert stitch("nse que c'est vraiment bon\" et \"", "", .Prose, none, "Bonjour.") == "Bonjour"
     assert stitch("Il a dit \"", "\"", .Prose, none, "Bonjour.") == "Bonjour"
     assert stitch("Run `", "` now", .Prose, none, "Cargo test.") == "cargo test"
     assert stitch("Il a dit ", "demain", .Prose, none, "\"bonjour\"") == "\"bonjour\" "
+    // S9: `$` and `#` glue as prefixes (`$HOME`, `#aius`) but keep spaces after words/amounts (`50$`, `C#`).
+    assert stitch("Ça coûte 50$", "", .Prose, none, "Par mois.") == " par mois."
+    assert stitch("En C#", "", .Prose, none, "On peut.") == " on peut."
+    assert stitch("dans #", "", .Prose, none, "Aius.") == "aius."
+    assert stitch("Coût ", "demain", .Prose, none, "50$.") == "50$ "
+    // S10: a closed quote ending a sentence keeps the next sentence capitalized.
+    assert stitch("Il a dit \"c'est bon.\" ", "", .Prose, none, "Ensuite il part.") == "Ensuite il part."
     // S4: code comments, task checkboxes, and shell/agent prompts keep initial capital; prose %/$ stay mid-sentence.
     assert stitch("// ", "", .Code, none, "Vérifie le cache.") == "Vérifie le cache."
     assert stitch("- [ ] ", "", .Prose, none, "Ajouter un test.") == "Ajouter un test."
