@@ -1360,6 +1360,9 @@ void mac_prewarm(const uint8_t *u, size_t un) {
     r.HTTPMethod = @"HEAD";
     r.assumesHTTP3Capable = YES;
     [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
+    if ([base isEqualToString:bases[@"aius"]] && keys[@"aius"]) { // the relay looks the account up now, not when the text is ready
+        r = request([base stringByAppendingString:@"/models"], @"aius");
+    }
     [[web dataTaskWithRequest:r completionHandler:^(NSData *d, NSURLResponse *res, NSError *e) {
         (void)d; (void)res; (void)e;
     }] resume];
