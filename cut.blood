@@ -8,6 +8,7 @@ const MIN_FRAMES: u64 = 600
 const PAUSE_FRAMES: u64 = 30
 /// A silence this long may be the end of the dictation.
 const QUIET_FRAMES: u64 = 5
+const HELD_FRAMES: u64 = 5
 /// Below this level even the loudest frame is only room noise.
 pub const SILENCE: f32 = 0.003
 
@@ -23,7 +24,18 @@ fn quiet(levels: [f32], limit: f32) -> bool {
 }
 
 /// Above this level a frame may hold a soft word. Lower than the limit of a cut, because a word missed here is lost.
-fn faint(levels: [f32]) -> f32 { std.num.max(SILENCE, peak(levels) * 0.03) }
+fn faint(levels: [f32]) -> f32 { std.num.max(SILENCE, held(levels) * 0.03) }
+
+/// The loudest level held for 100 ms. A knock on the desk is louder than speech but shorter, and must not make speech look faint.
+fn held(levels: [f32]) -> f32 {
+    let top: f32 = 0.0
+    for i in HELD_FRAMES..levels.len() + 1 {
+        let low = levels[i - HELD_FRAMES]
+        for l in levels[i - HELD_FRAMES..i] { if l < low { low = l } }
+        if low > top { top = low }
+    }
+    top
+}
 
 /// The user spoke, then went quiet for a moment.
 pub fn paused(levels: [f32]) -> bool {
@@ -81,4 +93,15 @@ test "a soft sound counts as speech and starts the silence over" {
     assert spoke(v, 55) && !paused(v)
     for _ in 0..5 { v.push(0.001) }
     assert paused(v)
+}
+
+test "a knock does not turn soft words into silence" {
+    let v: Vec<f32> = Vec.filled(3, 0.7)
+    for _ in 0..50 { v.push(0.05) }
+    for _ in 0..5 { v.push(0.01) }
+    assert !paused(v)
+    for _ in 0..5 { v.push(0.001) }
+    assert paused(v)
+    v.push(0.01)
+    assert spoke(v, 63)
 }
