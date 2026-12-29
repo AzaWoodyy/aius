@@ -38,14 +38,14 @@ Measured on an Apple M4 (16 GB, macOS 27.2) with `cohere-transcribe-2.0-nano-Q8_
 | Local STT — 0.5 s / 0.9 s (`16 kHz`) | **11 ms** / **16 ms** (1 s trailing zero-pad stops short-clip hallucinations) |
 | Local STT — 2.0 s (`16 kHz`) | **92 ms** |
 | Local STT — 8.0 s (`48` / `44.1` / `24 kHz`) | **149 ms** / **173 ms** / **208 ms** (Kaiser `vDSP_desamp` + streaming `AudioConverter`) |
-| Cloud cleanup (Cerebras) | **284–356 ms** offline replay (~60 ms faster live with HTTP/3 prewarm) |
+| Cloud cleanup (Cerebras, offline replay) | **284–376 ms** (~60 ms faster live with HTTP/3 prewarm) |
 
 ## Privacy & security
 
 Aius has **zero telemetry** and never sends audio off your Mac.
 
 - **Local speech:** microphone capture, resampling, VAD, and transcription all stay on-device. Audio chunks are `mmap`-allocated on demand and returned to macOS via `madvise(MADV_FREE_REUSABLE)` 3 s after dictation ends.
-- **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot. Turn cleanup off for 100% offline operation.
+- **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot. Turn cleanup off in the menu bar or settings for 100% offline interactive dictation (note: the CLI WAV replay mode uses any saved Keychain provider key regardless of the menu toggle).
 - **Password fields excluded:** when macOS Secure Input is active or the focused control is a password field, Aius skips both cloud cleanup and local history.
 - **Local history & logs:** dictations are stored in plaintext in `~/Library/Application Support/Aius/history.jsonl` (`0600` inside a `0700` folder) until you clear or delete them in **Historique**. Timing logs go to `~/Library/Logs/Aius/aius.log` (`0600`) and never contain dictated text.
 - **API keys:** keys are stored in the macOS login Keychain under service `dictation-relay` via `/usr/bin/security`. This avoids password prompts after local rebuilds; the trade-off is that another process running under your user account can also query `/usr/bin/security` for that item without prompting.
@@ -57,7 +57,7 @@ Needs an **Apple Silicon Mac** running **macOS 15 or later**, Xcode Command Line
 1. **Install Blood 0.0.26:**
 
 ```sh
-curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh
+curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh | sh -s -- --version 0.0.26
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 
@@ -77,7 +77,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 ```sh
 ./make.sh
-cp -R build/Aius.app /Applications/Aius.app
+rm -rf /Applications/Aius.app && ditto build/Aius.app /Applications/Aius.app
 open /Applications/Aius.app
 ```
 
@@ -94,11 +94,11 @@ For optional cloud cleanup, open **Réglages → Nettoyage** from the menu bar i
 ```sh
 blood check                # typecheck Blood sources
 blood test                 # 31 unit tests (clean, cut, fit, names, press, race)
-./tests/states.sh          # 43 state-machine & shortcut scenarios (no vendor/lib needed)
+./tests/states.sh          # 44 state-machine & shortcut scenarios (no vendor/lib needed)
 ./tests/window.sh          # AppKit UI, overlay, caret & shortcut tests (ASan + UBSan)
 ```
 
-Replay any recording at speaking speed through the full local pipeline and print JSON timings:
+Replay any recording at speaking speed through the pipeline and print JSON timings (uses cloud cleanup whenever a provider key is saved in Keychain):
 
 ```sh
 build/Aius.app/Contents/MacOS/aius path/to/recording.wav

@@ -112,6 +112,7 @@ typedef struct {
 
 static os_unfair_lock caret_lock = OS_UNFAIR_LOCK_INIT;
 static CaretCache caret_cache;
+static dispatch_semaphore_t caret_done;
 static dispatch_queue_t caret_queue;
 
 static NSString *ax_string_for_range(AXUIElementRef el, NSInteger loc, NSInteger len) {
@@ -277,22 +278,29 @@ void mac_caret_probe(uint64_t session) {
     NSString *bundle = [front.bundleIdentifier copy] ?: @"";
     uint32_t bkind = caret_classify_app(bundle, nil);
     bool sec = IsSecureEventInputEnabled();
+    bool should_probe = !sec && AXIsProcessTrusted() && pid > 0 && pid != getpid();
+    dispatch_semaphore_t sem = should_probe ? dispatch_semaphore_create(0) : nil;
 
     os_unfair_lock_lock(&caret_lock);
     caret_cache.session = session;
     caret_cache.front_pid = pid;
     caret_cache.bundle_kind = bkind;
     caret_cache.kind = bkind;
-    caret_cache.ready = sec;
+    caret_cache.ready = !should_probe;
     caret_cache.secure = sec;
     caret_cache.before_len = 0;
     caret_cache.after_len = 0;
+    caret_done = sem;
     os_unfair_lock_unlock(&caret_lock);
 
-    if (sec || !AXIsProcessTrusted() || pid <= 0 || pid == getpid()) return;
+    if (!should_probe) return;
     if (!caret_queue) caret_queue = dispatch_queue_create("aius.caret", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
     dispatch_async(caret_queue, ^{
         @autoreleasepool { run_caret_probe(session, pid, bundle); }
+        os_unfair_lock_lock(&caret_lock);
+        if (caret_cache.session == session) caret_cache.ready = true;
+        os_unfair_lock_unlock(&caret_lock);
+        dispatch_semaphore_signal(sem);
     });
 }
 
@@ -307,8 +315,26 @@ bool caret_last_secure(void) {
 
 bool mac_caret_secure(uint64_t session) {
     if (IsSecureEventInputEnabled()) return true;
+    dispatch_semaphore_t sem = nil;
     os_unfair_lock_lock(&caret_lock);
-    bool sec = (caret_cache.session == session && caret_cache.secure);
+    if (caret_cache.session != session) {
+        os_unfair_lock_unlock(&caret_lock);
+        return false;
+    }
+    if (caret_cache.ready) {
+        bool sec = caret_cache.secure;
+        os_unfair_lock_unlock(&caret_lock);
+        return sec;
+    }
+    sem = caret_done;
+    os_unfair_lock_unlock(&caret_lock);
+
+    if (sem && dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 35 * NSEC_PER_MSEC)) == 0) {
+        dispatch_semaphore_signal(sem);
+    }
+
+    os_unfair_lock_lock(&caret_lock);
+    bool sec = (caret_cache.session == session) ? (caret_cache.ready ? caret_cache.secure : true) : false;
     os_unfair_lock_unlock(&caret_lock);
     return sec;
 }

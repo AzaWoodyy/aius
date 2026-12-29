@@ -76,5 +76,7 @@ export CARET_BEFORE="" CARET_AFTER="" CARET_KIND="2"
 t 1 1 1 "0:1:0 1000:2:1000" "caret stitch drops trailing period in terminal" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit) stop done"
 export CARET_BEFORE="" CARET_AFTER="" CARET_KIND="" CARET_SECURE="1"
 t 1 1 1 "0:1:0 1000:2:1000" "secure field skips cloud cleanup and pastes raw text" "mic LISTEN CLEAN stt(1140 ms) paste(euh brut dit) stop done"
-export CARET_SECURE=""
+export QUIET="1000-2000"
+t 1 1 1 "0:1:0 1500:2:1500" "secure field skips cloud cleanup even on pre-transcribed draft" "mic LISTEN stt(1180 ms) CLEAN paste(euh brut dit) stop done"
+export QUIET="" CARET_SECURE=""
 exit $bad
