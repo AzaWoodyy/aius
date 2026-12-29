@@ -11,10 +11,14 @@ void note(NSString*s){printf("     log: %s\n",s.UTF8String);}
 NSString*data_path(NSString*n){return [dir stringByAppendingPathComponent:n];}
 static bool cl=true; bool cleanup_on(void){return cl;} void cleanup_set(bool b){cl=b;}
 static NSMutableSet*ks; bool key_known(NSString*s){return [ks containsObject:s];}
+void status_refresh(void){}
 void status_set_overlay(uint32_t s){(void)s;}
-static bool mod_ok=true; bool model_is_ready(void){return mod_ok;}
+static bool mod_ok=true, mod_loading=false; bool model_is_ready(void){return mod_ok;}
+bool model_is_loading(void){return mod_loading;}
+void model_retry_load(void){}
 uint64_t model_file_bytes(void){return mod_ok?503000000ULL:0;}
-NSDictionary<NSString*,NSNumber*>*provider_health(NSString*s){return [s isEqual:@"cerebras"]?@{@"ok":@YES,@"status":@200,@"ms":@218,@"seen":@YES}:nil;}
+static int cerebras_ms=218;
+NSDictionary<NSString*,NSNumber*>*provider_health(NSString*s){return [s isEqual:@"cerebras"]?@{@"ok":@YES,@"status":@200,@"ms":@(cerebras_ms),@"seen":@YES}:nil;}
 static NSString*pref_mic=@"";
 NSArray<NSDictionary<NSString*,NSString*>*>*audio_inputs(void){return @[@{@"uid":@"BuiltInMic",@"name":@"Micro MacBook Pro",@"bt":@"0"},@{@"uid":@"AirPodsUID",@"name":@"AirPods Pro",@"bt":@"1"}];}
 NSString*audio_preferred_uid(void){return pref_mic;}
@@ -114,18 +118,34 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  [btn(@"Filtre historique : Propre") performClick:nil];ck("history filter Propre keeps cleaned rows",((NSArray*)[settings valueForKey:@"found"]).count==4);
  [btn(@"Filtre historique : Tout") performClick:nil];ck("history filter Tout restores all rows",((NSArray*)[settings valueForKey:@"found"]).count==5);
  // Expand row 1 (Anouk / Anouka) to inspect clean + Entendu + 1-click dictionary suggestion.
+ // Seed existing `Anouk = Anouque` in mots.txt to verify + Dictionnaire appends without wiping existing heard forms (S2).
+ [@"Anouk = Anouque\n" writeToFile:data_path(@"mots.txt") atomically:YES encoding:4 error:nil];
  [settings setValue:@1 forKey:@"expanded_row"];[(NSTableView*)[settings valueForKey:@"table"] reloadData];run(.2);shot("history-expanded");
  ck("expanded row shows Entendu and + Dictionnaire suggestion",says(@"Entendu")&&btn(@"+ Dictionnaire : Anouka → Anouk")!=nil&&btn(@"Copier brut")!=nil);
+ // S7: typing in search collapses expanded row so another entry does not open.
+ q.stringValue=@"jeudi";[settings controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:q]];
+ ck("searching collapses expanded row",[[settings valueForKey:@"expanded_row"] integerValue]==-1);
+ q.stringValue=@"";[settings controlTextDidChange:[NSNotification notificationWithName:NSControlTextDidChangeNotification object:q]];
+ [settings setValue:@1 forKey:@"expanded_row"];[(NSTableView*)[settings valueForKey:@"table"] reloadData];run(.1);
  [btn(@"+ Dictionnaire : Anouka → Anouk") performClick:nil];run(.15);
- ck("+ Dictionnaire pre-fills word and heard fields",[fld(@"Mot").stringValue isEqual:@"Anouk"]&&[fld(@"Entendu").stringValue isEqual:@"Anouka"]);
+ ck("+ Dictionnaire appends to existing heard forms instead of wiping",[fld(@"Mot").stringValue isEqual:@"Anouk"]&&[fld(@"Entendu").stringValue isEqual:@"Anouque, Anouka"]);
  [btn(@"Historique") performClick:nil];run(.1);
+ // S1: append a new line on disk without refreshing Settings, then delete row 0; newly appended line must survive.
+ {NSString*hp=data_path(@"history.jsonl");NSString*old=[NSString stringWithContentsOfFile:hp encoding:4 error:nil];
+  [[old stringByAppendingString:@"{\"at\":9999999999,\"raw\":\"new\",\"clean\":\"Nouvelle dictée en direct.\",\"by\":\"cerebras\",\"audio_ms\":1200}\n"] writeToFile:hp atomically:YES encoding:4 error:nil];}
  [settings setValue:@0 forKey:@"expanded_row"];[(NSTableView*)[settings valueForKey:@"table"] reloadData];run(.1);
  [btn(@"Supprimer cette dictée") performClick:nil];run(.1);
- ck("single-row delete removes only one history entry",((NSArray*)[settings valueForKey:@"history"]).count==4);
+ ck("single-row delete preserves newly appended dictations on disk",((NSArray*)[settings valueForKey:@"history"]).count==5&&says(@"Nouvelle dictée en direct."));
  {[W makeFirstResponder:nil];NSInteger n=NSPasteboard.generalPasteboard.changeCount;bool threw=false;@try{ck("cmd+c finds nobody",![NSApp sendAction:@selector(copy:) to:nil from:ed.itemArray[0]]);}@catch(NSException*x){threw=true;}ck("cmd+c with nothing selected does nothing",!threw&&NSPasteboard.generalPasteboard.changeCount==n);}
  [btn(@"Tout effacer…") performClick:nil];run(.5);ck("asks first",W.attachedSheet&&has(@"history.jsonl"));[W endSheet:W.attachedSheet returnCode:NSAlertSecondButtonReturn];run(.5);ck("no keeps all",has(@"history.jsonl"));
  [btn(@"Tout effacer…") performClick:nil];run(.5);[W endSheet:W.attachedSheet returnCode:NSAlertFirstButtonReturn];run(.6);ck("yes erases",!has(@"history.jsonl")&&says(@"apparaîtront"));
- [btn(@"Nettoyage") performClick:nil];shot("cleanup");ck("cleanup shows live latency and privacy card",says(@"218 ms")&&says(@"relais à 400 ms")&&says(@"Confidentialité"));[btn(@"Nettoyer le texte") performClick:nil];ck("cleanup off",!cl);
+ [btn(@"Nettoyage") performClick:nil];shot("cleanup");ck("cleanup shows live latency and privacy card",says(@"218 ms")&&says(@"relais à 400 ms")&&says(@"Confidentialité"));
+ // S5: live health refreshes in place when returning to Nettoyage without leaving the tab.
+ cerebras_ms=142;[settings refresh];ck("cleanup live latency refreshes in place",says(@"142 ms"));cerebras_ms=218;
+ // S13: when only Groq has a key, Groq shows primary status instead of standby.
+ [ks removeObject:@"cerebras"];[settings refresh];ck("groq shows primary status when cerebras has no key",says(@"Utilisé en premier · prêt")&&!says(@"relais à 400 ms"));
+ [ks addObject:@"cerebras"];[settings refresh];
+ [btn(@"Nettoyer le texte") performClick:nil];ck("cleanup off",!cl);
  method_exchangeImplementations(class_getInstanceMethod(NSWorkspace.class,@selector(openURL:)),class_getInstanceMethod(NSWorkspace.class,@selector(fake_open:)));
  [btn(@"Ouvrir la console Groq dans le navigateur") performClick:nil];ck("the console opens and the key stays",[opened.absoluteString isEqual:@"https://console.groq.com/keys"]&&!fld(@"Colle"));
  [ks removeObject:@"cerebras"];[btn(@"Nettoyage") performClick:nil];shot("cleanup-no-key");[btn(@"Créer une clé Cerebras dans le navigateur") performClick:nil];ck("without a key, the site opens and the field waits",[opened.host isEqual:@"cloud.cerebras.ai"]&&fld(@"Colle"));shot("key-entry");

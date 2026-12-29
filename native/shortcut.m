@@ -60,6 +60,14 @@ static void load(void) {
     name = [d[@"nom"] isKindOfClass:NSString.class] ? d[@"nom"] : nil;
 }
 NSArray<NSString *> *shortcut_caps(void) { load(); return caps(current, name); }
+NSString *shortcut_hint(void) {
+    NSString *keys = [shortcut_caps() componentsJoinedByString:@" "];
+    if (shortcut_taps() == 1 && !shortcut_hold()) return [NSString stringWithFormat:@"Clique sur %@ pour démarrer, reclique pour arrêter", keys];
+    if (shortcut_taps() == 2 && !shortcut_hold()) return [NSString stringWithFormat:@"Appuie deux fois sur %@ pour démarrer, une fois pour arrêter", keys];
+    if (shortcut_taps() == 1) return [NSString stringWithFormat:@"Clique ou maintiens %@ pour parler", keys];
+    if (shortcut_taps() == 2) return [NSString stringWithFormat:@"Maintiens %@ ou appuie deux fois pour parler", keys];
+    return [NSString stringWithFormat:@"Maintiens %@ et parle", keys];
+}
 
 static OSStatus on_hot(EventHandlerCallRef c, EventRef e, void *u) {
     if (GetEventKind(e) == kEventHotKeyPressed) {

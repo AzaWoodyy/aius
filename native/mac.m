@@ -550,25 +550,22 @@ static NSMutableData *to_16k(NSData *raw, double in_rate) {
 }
 
 static void quiet(transcribe_log_level level, const char *msg, void *u) {}
-static bool model_ready_flag, model_seen_flag, ui_running;
+static bool model_ready_flag, model_seen_flag, model_reloading_flag, ui_running;
 static NSString *model_file_path;
-static void status_refresh(void);
 
 bool model_is_ready(void) { return model_ready_flag; }
+bool model_is_loading(void) { return !model_seen_flag || model_reloading_flag; }
 uint64_t model_file_bytes(void) {
     if (!model_file_path.length) return 0;
     NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:model_file_path error:nil];
     return a ? a.fileSize : 0;
 }
 
-// Loads the model and runs it once on silence: the first run compiles the GPU programs, about 0.6 s.
-void mac_stt_load(const uint8_t *p, size_t n) {
-    NSString *path = str(p, n);
-    model_file_path = [path copy];
+static void load_model_async(NSString *path, bool initial) {
     dispatch_async(stt_queue, ^{
         transcribe_log_set(quiet, NULL);
         transcribe_init_backends_default();
-        if (transcribe_open(path.fileSystemRepresentation, NULL, NULL, &stt) == TRANSCRIBE_OK) {
+        if (!stt && transcribe_open(path.fileSystemRepresentation, NULL, NULL, &stt) == TRANSCRIBE_OK) {
             transcribe_set_abort_callback(stt, stt_stopped, NULL);
             float *silence = calloc(32000, sizeof(float));
             run_stt(silence, 32000);
@@ -578,11 +575,27 @@ void mac_stt_load(const uint8_t *p, size_t n) {
         dispatch_async(dispatch_get_main_queue(), ^{
             model_ready_flag = loaded;
             model_seen_flag = true;
+            model_reloading_flag = false;
             status_refresh();
-            if (ui_running) welcome_open_if_needed();
+            settings_refresh();
+            if (initial && ui_running) welcome_open_if_needed();
         });
         post(EV_READY, loaded);
     });
+}
+
+void model_retry_load(void) {
+    if (model_ready_flag || model_reloading_flag || !model_file_path.length || model_file_bytes() == 0) return;
+    model_reloading_flag = true;
+    status_refresh();
+    load_model_async(model_file_path, false);
+}
+
+// Loads the model and runs it once on silence: the first run compiles the GPU programs, about 0.6 s.
+void mac_stt_load(const uint8_t *p, size_t n) {
+    NSString *path = str(p, n);
+    model_file_path = [path copy];
+    load_model_async(path, true);
 }
 void mac_stt(uint64_t ident, uint64_t from_ms, uint64_t to_ms) {
     double local_rate = rate;
@@ -686,7 +699,10 @@ void key_save(NSString *service, NSString *key, void (^done)(NSString *)) {
                 if (![stored_key(service) isEqual:key]) trouble = @"Le trousseau a refusé";
             }
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!trouble) keys[service] = key;
+                if (!trouble) {
+                    keys[service] = key;
+                    @synchronized(texts) { [health removeObjectForKey:service]; }
+                }
                 done(trouble);
             });
         });
@@ -974,7 +990,7 @@ static bool prereqs_missing(void) {
     return !mic_ok || !ax_ok || !mod_ok;
 }
 
-static void status_refresh(void) {
+void status_refresh(void) {
     if (!item.button) return;
     item.button.appearsDisabled = prereqs_missing();
 }
@@ -982,14 +998,6 @@ static void status_refresh(void) {
 void status_set_overlay(uint32_t state) {
     ui_overlay_state = state;
     status_refresh();
-}
-
-static NSString *shortcut_hint_line(void) {
-    NSString *keys_str = [shortcut_caps() componentsJoinedByString:@" "];
-    if (shortcut_taps() == 1 && !shortcut_hold()) return [NSString stringWithFormat:@"Appuie sur %@ et parle", keys_str];
-    if (shortcut_taps() == 2 && !shortcut_hold()) return [NSString stringWithFormat:@"Appuie deux fois sur %@ et parle", keys_str];
-    if (shortcut_taps() == 1) return [NSString stringWithFormat:@"Clique ou maintiens %@ pour parler", keys_str];
-    return [NSString stringWithFormat:@"Maintiens %@ et parle", keys_str];
 }
 
 @interface Menu : NSObject <NSMenuDelegate, NSApplicationDelegate>
@@ -1010,16 +1018,18 @@ static NSString *shortcut_hint_line(void) {
     [m removeAllItems];
     bool mic_ok = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
     bool ax_ok = AXIsProcessTrusted();
-    bool mod_missing = model_seen_flag && !model_ready_flag;
+    bool mod_loading = model_is_loading();
+    bool mod_missing = !mod_loading && !model_ready_flag;
     NSString *headline = @"Prêt";
     NSColor *dot = [NSColor colorWithSRGBRed:0.498 green:0.827 blue:0.647 alpha:1];
-    if (mod_missing) { headline = @"Modèle vocal absent"; dot = [NSColor colorWithSRGBRed:0.941 green:0.706 blue:0.620 alpha:1]; }
+    if (mod_loading) { headline = @"Chargement du modèle…"; dot = [NSColor colorWithSRGBRed:0.541 green:0.643 blue:0.769 alpha:1]; }
+    else if (mod_missing) { headline = @"Modèle vocal absent"; dot = [NSColor colorWithSRGBRed:0.941 green:0.706 blue:0.620 alpha:1]; }
     else if (!mic_ok || !ax_ok) { headline = @"Autorisation manquante"; dot = [NSColor colorWithSRGBRed:0.941 green:0.706 blue:0.620 alpha:1]; }
     else if (ui_overlay_state == 1) { headline = @"Écoute…"; }
     else if (ui_overlay_state == 2) { headline = @"Nettoyage…"; }
 
     NSMenuItem *head = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
-    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"●  %@\n%@", headline, shortcut_hint_line()]];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc] initWithString:[NSString stringWithFormat:@"●  %@\n%@", headline, shortcut_hint()]];
     [attr addAttributes:@{NSForegroundColorAttributeName : dot, NSFontAttributeName : [NSFont systemFontOfSize:10]} range:NSMakeRange(0, 1)];
     [attr addAttributes:@{NSForegroundColorAttributeName : NSColor.labelColor, NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightMedium]} range:NSMakeRange(3, headline.length)];
     [attr addAttributes:@{NSForegroundColorAttributeName : NSColor.secondaryLabelColor, NSFontAttributeName : [NSFont systemFontOfSize:11]} range:NSMakeRange(4 + headline.length, attr.length - 4 - headline.length)];

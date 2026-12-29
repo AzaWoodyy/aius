@@ -16,20 +16,18 @@ static NSDictionary<NSString *, NSString *> *key_pages(void) { return @{@"groq" 
 
 static NSString *trim(NSString *s) { return [s stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]; }
 
-static CGFloat wrapped_height(NSString *s, CGFloat width, CGFloat font_size, NSFontWeight weight) {
-    if (!s.length || width <= 0) return 0;
-    NSRect r = [s boundingRectWithSize:NSMakeSize(width, 10000)
-                               options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingUsesFontLeading
-                            attributes:@{NSFontAttributeName : [NSFont systemFontOfSize:font_size weight:weight]}];
-    return ceil(r.size.height);
-}
-
 static NSTextField *wrapping_text(NSString *s, CGFloat size, NSFontWeight weight, NSColor *color) {
     NSTextField *f = [NSTextField wrappingLabelWithString:s ?: @""];
     f.font = [NSFont systemFontOfSize:size weight:weight];
     f.textColor = color;
     f.selectable = NO;
     return f;
+}
+
+static CGFloat wrapped_height(NSString *s, CGFloat width, CGFloat font_size, NSFontWeight weight) {
+    if (!s.length || width <= 0) return 0;
+    NSTextField *f = wrapping_text(s, font_size, weight, ink());
+    return ceil([f.cell cellSizeForBounds:NSMakeRect(0, 0, width, 10000)].height);
 }
 
 // ---- mots.txt: one line per word, `word = heard, heard` ----
@@ -95,31 +93,62 @@ static NSArray<NSDictionary *> *history_read(void) {
     return out.reverseObjectEnumerator.allObjects;
 }
 
-static BOOL history_write_without(NSArray<NSDictionary *> *entries, NSDictionary *drop) {
-    NSMutableString *out = [NSMutableString new];
-    BOOL dropped = NO;
-    // Entries are newest-first in memory; write back oldest-first so appends stay chronological.
-    for (NSDictionary *one in entries.reverseObjectEnumerator) {
-        if (!dropped && one == drop) { dropped = YES; continue; }
-        NSString *line = one[@"_line"];
-        if (line.length) {
-            [out appendString:line];
-            [out appendString:@"\n"];
-        }
-    }
+/// Removes only the latest line matching `target_line` from the full file on disk, keeping older and newly appended lines intact.
+static BOOL history_delete_line(NSString *target_line) {
+    if (!target_line.length) return NO;
     NSString *path = data_path(@"history.jsonl");
-    if (!out.length) {
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if (!raw.length) return NO;
+    NSData *needle = [target_line dataUsingEncoding:NSUTF8StringEncoding];
+    if (!needle.length) return NO;
+    const char *bytes = raw.bytes, *nb = needle.bytes;
+    size_t total = raw.length, nlen = needle.length;
+    size_t match_start = SIZE_MAX, match_end = 0;
+    size_t p = 0;
+    while (p < total) {
+        const char *nl = memchr(bytes + p, '\n', total - p);
+        size_t line_end = nl ? (size_t)(nl - bytes) : total;
+        size_t next = nl ? line_end + 1 : total;
+        if (line_end - p == nlen && memcmp(bytes + p, nb, nlen) == 0) {
+            match_start = p;
+            match_end = next;
+        }
+        p = next;
+    }
+    if (match_start == SIZE_MAX) return NO;
+    size_t kept = total - (match_end - match_start);
+    if (kept == 0) {
         [NSFileManager.defaultManager removeItemAtPath:path error:nil];
         return YES;
     }
     NSString *tmp = [path stringByAppendingString:@".tmp"];
     int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return NO;
-    NSData *bytes = [out dataUsingEncoding:NSUTF8StringEncoding];
-    ssize_t wrote = write(fd, bytes.bytes, bytes.length);
+    BOOL ok = YES;
+    if (match_start > 0 && write(fd, bytes, match_start) != (ssize_t)match_start) ok = NO;
+    if (ok && match_end < total && write(fd, bytes + match_end, total - match_end) != (ssize_t)(total - match_end)) ok = NO;
     close(fd);
-    if (wrote != (ssize_t)bytes.length) { unlink(tmp.fileSystemRepresentation); return NO; }
+    if (!ok) { unlink(tmp.fileSystemRepresentation); return NO; }
     return rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) == 0;
+}
+
+static void request_mic_permission(void (^on_done)(void)) {
+    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (st == AVAuthorizationStatusNotDetermined) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                status_refresh();
+                if (on_done) on_done();
+            });
+        }];
+    } else {
+        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
+    }
+}
+
+static void request_ax_permission(void) {
+    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
 }
 
 static NSString *provider_label(NSString *by) {
@@ -295,6 +324,8 @@ static NSView *icon_badge(NSString *symbol, CGFloat box, CGFloat pt) {
     NSString *key_trouble;
     BOOL checking;
     Well *key;
+    Knob *cleanup_switch;
+    NSArray<NSTextField *> *service_lines;
 }
 
 // ---- building ----
@@ -507,15 +538,50 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
     return s;
 }
 
+- (void)refresh_cleanup_lines {
+    if (!cleanup_switch) return;
+    cleanup_switch.state = cleanup_on();
+    NSArray *services = @[ @"cerebras", @"groq" ];
+    NSArray *base_help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
+    BOOL has_primary = key_known(@"cerebras");
+    for (NSUInteger i = 0; i < 2 && i < service_lines.count; i++) {
+        NSTextField *line = service_lines[i];
+        BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);
+        if (mine && key_trouble) {
+            line.stringValue = key_trouble;
+            line.textColor = rgb(0xf0b49e);
+        } else if (known) {
+            NSDictionary<NSString *, NSNumber *> *h = provider_health(services[i]);
+            if (h && h[@"seen"].boolValue) {
+                if (h[@"ok"].boolValue) {
+                    line.attributedStringValue = dot_status_line(rgb(0x7fd3a5), [NSString stringWithFormat:@"Prêt · dernier appel %ld ms", (long)h[@"ms"].integerValue], soft());
+                } else {
+                    NSInteger st = h[@"status"].integerValue;
+                    NSString *err = st > 0 ? [NSString stringWithFormat:@"Erreur HTTP %ld · dernier essai", (long)st] : @"Pas de réponse · dernier essai";
+                    line.attributedStringValue = dot_status_line(rgb(0xf0b49e), err, rgb(0xf0b49e));
+                }
+            } else if (i == 0 || !has_primary) {
+                line.attributedStringValue = dot_status_line(rgb(0x7fd3a5), @"Utilisé en premier · prêt", soft());
+            } else {
+                line.attributedStringValue = dot_status_line(rgb(0x8aa4c4), @"En veille · relais à 400 ms", soft());
+            }
+        } else {
+            line.stringValue = base_help[i];
+            line.textColor = soft();
+        }
+    }
+}
+
 - (void)cleanup {
     Card *c = [self card:112 rows:@[ @58 ]];
-    Knob *k = [self knob:@"Nettoyer le texte" look:LOOK_SWITCH action:@selector(cleanup:)];
-    k.state = cleanup_on();
-    [self row:c at:0 height:58 title:@"Nettoyer le texte" help:@"Enlève les euh et les répétitions, remet la ponctuation" right:k];
+    cleanup_switch = [self knob:@"Nettoyer le texte" look:LOOK_SWITCH action:@selector(cleanup:)];
+    cleanup_switch.state = cleanup_on();
+    [self row:c at:0 height:58 title:@"Nettoyer le texte" help:@"Enlève les euh et les répétitions, remet la ponctuation" right:cleanup_switch];
     [self heading:@"Services" at:188];
     c = [self card:214 rows:@[ @66, @66 ]];
     NSArray *services = @[ @"cerebras", @"groq" ], *names = @[ @"Cerebras", @"Groq" ];
     NSArray *base_help = @[ @"Utilisé en premier", @"Prend le relais si besoin" ];
+    NSMutableArray<NSTextField *> *lines = [NSMutableArray new];
     key = nil;
     for (NSUInteger i = 0; i < 2; i++) {
         BOOL mine = [entering isEqual:services[i]], known = key_known(services[i]);
@@ -540,25 +606,8 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
             b.accessibilityLabel = [NSString stringWithFormat:@"%@ la clé %@", known ? @"Changer" : @"Ajouter", names[i]];
             right = beside(@[ state, b ], 14);
         }
-        NSTextField *line = [self row:c at:66 * i height:66 title:names[i] help:mine && key_trouble ? key_trouble : base_help[i] right:right];
-        if (mine && key_trouble) {
-            line.textColor = rgb(0xf0b49e);
-        } else if (known) {
-            NSDictionary<NSString *, NSNumber *> *h = provider_health(services[i]);
-            if (h && h[@"seen"].boolValue) {
-                if (h[@"ok"].boolValue) {
-                    line.attributedStringValue = dot_status_line(rgb(0x7fd3a5), [NSString stringWithFormat:@"Prêt · dernier appel %ld ms", (long)h[@"ms"].integerValue], soft());
-                } else {
-                    NSInteger st = h[@"status"].integerValue;
-                    NSString *err = st > 0 ? [NSString stringWithFormat:@"Erreur HTTP %ld · dernier essai", (long)st] : @"Pas de réponse · dernier essai";
-                    line.attributedStringValue = dot_status_line(rgb(0xf0b49e), err, rgb(0xf0b49e));
-                }
-            } else if (i == 0) {
-                line.attributedStringValue = dot_status_line(rgb(0x7fd3a5), @"Utilisé en premier · prêt", soft());
-            } else {
-                line.attributedStringValue = dot_status_line(rgb(0x8aa4c4), @"En veille · relais à 400 ms", soft());
-            }
-        }
+        NSTextField *line = [self row:c at:66 * i height:66 title:names[i] help:base_help[i] right:right];
+        [lines addObject:line];
         Knob *site = [self knob:known ? @"Console" : @"Créer une clé" look:LOOK_SITE action:@selector(open_site:)];
         site.identifier = services[i];
         site.accessibilityLabel = [NSString stringWithFormat:@"%@ %@ dans le navigateur", known ? @"Ouvrir la console" : @"Créer une clé", names[i]];
@@ -567,6 +616,8 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
         site.frameOrigin = NSMakePoint(16 + ceil(after) + 6, 66 * i + 14);
         [c addSubview:site];
     }
+    service_lines = lines;
+    [self refresh_cleanup_lines];
 
     // Privacy card with strictly symmetrical 14 pt top and bottom padding.
     NSString *privacy_body = @"Ta voix reste sur ce Mac. Seul le texte dicté et les noms pertinents du dictionnaire partent vers Cerebras ou Groq. En cas d’échec, le texte brut est collé.";
@@ -597,6 +648,8 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
     page = [[Pane alloc] initWithFrame:NSMakeRect(0, 0, WIDE, TALL)];
     table = nil;
     dict_empty = nil;
+    cleanup_switch = nil;
+    service_lines = nil;
     [window.contentView addSubview:page positioned:NSWindowBelow relativeTo:tabs[0]];
     for (Knob *t in tabs) t.state = t.tag == n;
     switch (n) {
@@ -659,20 +712,29 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
         login_help.stringValue = s == SMAppServiceStatusRequiresApproval ? @"À autoriser dans Réglages Système, Ouverture" : @"Prêt dès que tu ouvres ta session";
         BOOL mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
         BOOL keys = AXIsProcessTrusted();
+        BOOL mod_loading = model_is_loading();
         BOOL mod = model_is_ready();
-        missing.hidden = mic && keys && mod;
+        status_refresh();
+        missing.hidden = mic && keys && (mod || mod_loading);
         if (!keys) {
             missing_title.stringValue = @"Il manque une autorisation";
             missing_what.stringValue = @"Accessibilité, pour le raccourci et le collage";
             missing_btn.title = @"Autoriser";
+            missing_btn.hidden = NO;
         } else if (!mic) {
             missing_title.stringValue = @"Il manque une autorisation";
             missing_what.stringValue = @"Micro, pour t’entendre";
             missing_btn.title = @"Autoriser";
+            missing_btn.hidden = NO;
+        } else if (mod_loading) {
+            missing_title.stringValue = @"Chargement du modèle vocal…";
+            missing_what.stringValue = @"Prêt dans un instant";
+            missing_btn.hidden = YES;
         } else {
             missing_title.stringValue = @"Modèle vocal absent";
             missing_what.stringValue = @"Place model.gguf dans Application Support/Aius";
             missing_btn.title = @"Ouvrir le dossier";
+            missing_btn.hidden = NO;
         }
         missing_btn.frameSize = missing_btn.intrinsicContentSize;
         missing_btn.frameOrigin = NSMakePoint(INNER - 16 - missing_btn.frame.size.width, 8);
@@ -697,6 +759,8 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
         history_file = file;
         for (Knob *k in history_scope_btns) k.state = k.tag == history_scope;
         [self search];
+    } else if (current == PAGE_CLEANUP && !entering && !checking) {
+        [self refresh_cleanup_lines];
     }
 }
 
@@ -752,9 +816,10 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
 }
 - (void)authorize {
     if (!AXIsProcessTrusted()) {
-        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
+        request_ax_permission();
     } else if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
-        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
+        __weak Settings *me = self;
+        request_mic_permission(^{ [me refresh]; });
     } else {
         NSString *dir = data_path(@"");
         [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:nil];
@@ -879,16 +944,28 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
     NSDictionary<NSString *, NSString *> *pair = suggest_dict_pair(one[@"raw"], one[@"clean"]);
     [self show:PAGE_DICTIONARY];
     if (pair) {
-        word.field.stringValue = pair[@"word"];
-        heard.field.stringValue = pair[@"heard"];
+        NSString *wname = pair[@"word"], *wform = pair[@"heard"];
+        Word *existing = nil;
+        for (Word *w in words) if ([w.name isEqualToString:wname]) { existing = w; break; }
+        if (existing) {
+            [self edit:existing];
+            NSMutableArray<NSString *> *forms = [heard_list(existing.heard) mutableCopy];
+            BOOL seen = NO;
+            for (NSString *f in forms) if ([f caseInsensitiveCompare:wform] == NSOrderedSame) { seen = YES; break; }
+            if (!seen) [forms addObject:wform];
+            heard.field.stringValue = [forms componentsJoinedByString:@", "];
+        } else {
+            word.field.stringValue = wname;
+            heard.field.stringValue = wform;
+        }
     }
     [window makeFirstResponder:word.field];
 }
 - (void)delete_history_row:(Knob *)k {
     NSInteger r = [table rowForView:k];
     if (r < 0 || r >= (NSInteger)found.count) return;
-    NSDictionary *target = found[(NSUInteger)r];
-    if (!history_write_without(history, target)) return;
+    NSString *line = found[(NSUInteger)r][@"_line"];
+    if (!history_delete_line(line)) return;
     expanded_row = -1;
     history_file = nil;
     [self refresh];
@@ -1095,10 +1172,15 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
 - (BOOL)tableView:(NSTableView *)t shouldSelectRow:(NSInteger)r { return NO; }
 
 // ---- typing and the window ----
-- (void)controlTextDidChange:(NSNotification *)n { if (n.object == find.field) [self search]; }
+- (void)controlTextDidChange:(NSNotification *)n {
+    if (n.object == find.field) {
+        expanded_row = -1;
+        [self search];
+    }
+}
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)v doCommandBySelector:(SEL)s {
     if (s != @selector(cancelOperation:)) return NO;
-    if (c == find.field) { find.field.stringValue = @""; [self search]; }
+    if (c == find.field) { find.field.stringValue = @""; expanded_row = -1; [self search]; }
     else if (current == PAGE_CLEANUP) { entering = nil; [self show:PAGE_CLEANUP]; }
     else { [self edit:nil]; [window makeFirstResponder:nil]; }
     return YES;
@@ -1142,6 +1224,7 @@ static NSString *strip_marks(NSString *s) { return trim([s stringByReplacingOccu
         [window center];
     }
     if (!page || current != n) [self show:n]; // the same page keeps what is being typed
+    else [self refresh];
     [window makeKeyAndOrderFront:nil];
     [NSApp activate];
 }
@@ -1151,6 +1234,9 @@ static Settings *settings;
 void settings_open(NSInteger n) {
     if (!settings) settings = [Settings new];
     [settings open:n];
+}
+void settings_refresh(void) {
+    if (settings) [settings refresh];
 }
 
 // ---- first-run Welcome window (shown only when a prerequisite is missing) ----
@@ -1176,21 +1262,11 @@ void settings_open(NSInteger n) {
 }
 
 - (void)grant_mic {
-    AVAuthorizationStatus st = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
-    if (st == AVAuthorizationStatusNotDetermined) {
-        __weak Welcome *me = self;
-        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
-            dispatch_async(dispatch_get_main_queue(), ^{ [me rebuild]; });
-        }];
-    } else {
-        [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"]];
-    }
+    __weak Welcome *me = self;
+    request_mic_permission(^{ [me rebuild]; });
 }
 
-- (void)grant_ax {
-    AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef) @{(__bridge NSString *)kAXTrustedCheckOptionPrompt : @YES});
-    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"]];
-}
+- (void)grant_ax { request_ax_permission(); }
 
 - (void)open_model_dir {
     NSString *dir = data_path(@"");
@@ -1281,15 +1357,18 @@ void settings_open(NSInteger n) {
         uint64_t bytes = model_file_bytes();
         mod_help = bytes > 0 ? [NSString stringWithFormat:@"Cohere Transcribe 2.0 Nano · prêt sur ce Mac (%llu Mo)", (unsigned long long)(bytes / (1000 * 1000))]
                              : @"Cohere Transcribe 2.0 Nano · prêt sur ce Mac";
+    } else if (model_is_loading()) {
+        mod_r = status_pill(@"Chargement…", rgb(0x8aa4c4));
+        mod_help = @"Préparation du moteur vocal local…";
     } else {
         Knob *b = [Knob knob:@"Ouvrir le dossier" look:LOOK_PUSH target:self action:@selector(open_model_dir)];
         b.frameSize = b.intrinsicContentSize;
         mod_r = b;
-        mod_help = @"Place model.gguf dans Application Support/Aius";
+        mod_help = @"Place model.gguf dans Application Support/Aius (chargement auto)";
     }
     [self add_prereq_row:c at:116 height:58 icon:@"waveform" title:@"Modèle vocal local" help:mod_help right:mod_r];
 
-    // Live dictation sandbox
+    // Live dictation sandbox inside a clipped scroll view so multi-line text never overlaps the hint.
     NSTextField *st = text(@"Teste ta voix ici", 13, NSFontWeightSemibold, rgb(0xc6ccd5));
     st.frame = NSMakeRect(EDGE + 2, 352, 240, 18);
     [body addSubview:st];
@@ -1306,7 +1385,20 @@ void settings_open(NSInteger n) {
     box.layer.borderColor = [NSColor colorWithWhite:1 alpha:high_contrast() ? 0.3 : 0.1].CGColor;
     [body addSubview:box];
 
-    sandbox = [[NSTextView alloc] initWithFrame:NSMakeRect(12, 10, INNER - 24, 64)];
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(12, 10, INNER - 24, 64)];
+    sv.drawsBackground = NO;
+    sv.hasVerticalScroller = YES;
+    sv.scrollerStyle = NSScrollerStyleOverlay;
+    sv.automaticallyAdjustsContentInsets = NO;
+
+    sandbox = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, INNER - 24, 64)];
+    sandbox.minSize = NSMakeSize(0, 64);
+    sandbox.maxSize = NSMakeSize(INNER - 24, 10000);
+    sandbox.verticallyResizable = YES;
+    sandbox.horizontallyResizable = NO;
+    sandbox.autoresizingMask = NSViewWidthSizable;
+    sandbox.textContainer.containerSize = NSMakeSize(INNER - 24, 10000);
+    sandbox.textContainer.widthTracksTextView = YES;
     sandbox.drawsBackground = NO;
     sandbox.font = [NSFont systemFontOfSize:13];
     sandbox.textColor = ink();
@@ -1315,7 +1407,8 @@ void settings_open(NSInteger n) {
     sandbox.delegate = self;
     sandbox.string = kept;
     sandbox.accessibilityLabel = @"Zone de test vocal";
-    [box addSubview:sandbox];
+    sv.documentView = sandbox;
+    [box addSubview:sv];
 
     placeholder = text(@"Clique ici et dis une phrase pour voir le texte apparaître…", 13, NSFontWeightRegular, soft());
     placeholder.frame = NSMakeRect(17, 11, INNER - 34, 18);
@@ -1327,10 +1420,7 @@ void settings_open(NSInteger n) {
     bsep.layer.backgroundColor = [NSColor colorWithWhite:1 alpha:0.07].CGColor;
     [box addSubview:bsep];
 
-    NSString *keys_str = [shortcut_caps() componentsJoinedByString:@" "];
-    NSString *hint_str = shortcut_taps() == 1
-        ? [NSString stringWithFormat:@"Clique sur %@ pour démarrer, reclique pour arrêter · Échap pour annuler", keys_str]
-        : [NSString stringWithFormat:@"Maintiens %@ et dis une phrase, puis relâche · Échap pour annuler", keys_str];
+    NSString *hint_str = [NSString stringWithFormat:@"%@ · Échap pour annuler", shortcut_hint()];
     NSTextField *hint = text(hint_str, 11.5, NSFontWeightRegular, soft());
     hint.frame = NSMakeRect(14, 86, INNER - 28, 16);
     [box addSubview:hint];
@@ -1369,14 +1459,18 @@ void settings_open(NSInteger n) {
     __block BOOL prev_mic = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
     __block BOOL prev_ax = AXIsProcessTrusted();
     __block BOOL prev_mod = model_is_ready();
+    __block BOOL prev_loading = model_is_loading();
     poll = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         Welcome *w = me;
         if (!w || !w->window.visible) { [t invalidate]; return; }
+        if (!model_is_ready() && !model_is_loading() && model_file_bytes() > 0) model_retry_load();
         BOOL m = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] == AVAuthorizationStatusAuthorized;
         BOOL a = AXIsProcessTrusted();
         BOOL d = model_is_ready();
-        if (m != prev_mic || a != prev_ax || d != prev_mod) {
-            prev_mic = m; prev_ax = a; prev_mod = d;
+        BOOL l = model_is_loading();
+        if (m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading) {
+            prev_mic = m; prev_ax = a; prev_mod = d; prev_loading = l;
+            status_refresh();
             [w rebuild];
         }
     }];

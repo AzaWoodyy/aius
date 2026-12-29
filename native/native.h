@@ -23,6 +23,8 @@ NSInteger overlay_pick_screen(const NSRect *frames, NSInteger count, bool has_ax
 void shortcut_try(void);
 /// What to print on the key caps, for example ⌃ and ⌥.
 NSArray<NSString *> *shortcut_caps(void);
+/// Human-readable French trigger hint matching the active shortcut, hold, and tap settings.
+NSString *shortcut_hint(void);
 /// Reads the next keys pressed in the app's window. `shown` gets them as they go down. `done` gets nil once they are the shortcut or Escape was pressed.
 void shortcut_record(void (^shown)(NSArray<NSString *> *caps), void (^done)(void), void (^refused)(NSString *why));
 void shortcut_record_stop(void);
@@ -42,12 +44,16 @@ void key_save(NSString *service, NSString *key, void (^done)(NSString *why));
 
 enum { PAGE_GENERAL, PAGE_DICTIONARY, PAGE_HISTORY, PAGE_CLEANUP };
 void settings_open(NSInteger page);
+void settings_refresh(void);
 void welcome_open(void);
 void welcome_open_if_needed(void);
 
 /// Live status and hardware hooks between mac.m, overlay.m, and settings.m.
+void status_refresh(void);
 void status_set_overlay(uint32_t state);
 bool model_is_ready(void);
+bool model_is_loading(void);
+void model_retry_load(void);
 /// File size of model.gguf in bytes, or 0 if absent.
 uint64_t model_file_bytes(void);
 /// Last cleanup provider result (`ok`, `status`, `ms`, `seen`), or nil if never called.
