@@ -98,8 +98,8 @@ static void on_key(NSEvent *e) {
         return;
     }
     if (current.key >= 0) return;
-    if (e.type != NSEventTypeFlagsChanged) { // a mouse button: ⌘-click or ⌃-click, when that key alone is the shortcut
-        if (held && current.side) { held = false; foreign = true; post(EV_CANCEL, 1); }
+    if (e.type != NSEventTypeFlagsChanged) { // ⌘-click or ⌃-click, when that key alone is the shortcut. A later click only moves the cursor while speaking.
+        if (held && current.side && current.side != kVK_Function && e.timestamp - held_since < 1) { held = false; foreign = true; post(EV_CANCEL, 1); }
         return;
     }
     // The arrow keys raise the fn flag too, so it only counts when it is the shortcut.
