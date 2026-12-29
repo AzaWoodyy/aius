@@ -52,6 +52,8 @@ const LOADING: u32 = 6
 
 /// Keep recording briefly after release when speech is still active, so word-final consonants are not clipped.
 const POST_ROLL_MS: u64 = 130
+/// Auto-stop hands-free mode after 30 s of complete silence, so a forgotten tap never records for 15 min.
+const SILENCE_STOP_MS: u64 = 30_000
 /// Maximum dictionary candidates sent to cloud cleanup per dictation.
 const MAX_PROMPT_NAMES: u64 = 10
 
@@ -61,6 +63,10 @@ const PROVIDER_SLOT: u64 = 900_000
 
 @derive(Copy, Eq)
 enum State { Idle, Listening, Closing, Transcribing, Cleaning }
+
+/// A shortcut press that arrived while the previous dictation was still finishing.
+@derive(Copy, Eq)
+enum Queued { None, Held, Lock, Wait(u64) }
 
 @derive(std.Json)
 struct Entry { at: u64, raw: str, clean: str, by: str, audio_ms: u64, stt_ms: u64, clean_ms: u64 }
@@ -78,6 +84,11 @@ struct App {
     hands_free: bool = false
     /// When a first tap ended, while a second one may still come. 0 otherwise.
     tapped: u64 = 0
+    /// Audio ms of the latest frame above `cut.SILENCE`, and when it was observed.
+    heard_ms: u64 = 0
+    heard_at: u64 = 0
+    /// Next dictation requested while finishing the current one.
+    queued: Queued = .None
     released: u64 = 0
     audio_ms: u64 = 0
     /// Where the piece being spoken starts.
@@ -128,10 +139,74 @@ fn levels_from(ms: u64) -> Vec<f32> needs { Mac } {
 /// `pill` is what the overlay shows on the way out: `HIDDEN`, or `PASTED` once the text is in.
 fn App.idle(mut a: App, pill: u32) needs { Mac } {
     a.state = .Idle
+    a.queued = .None
     a.drop_draft()
     if !a.offline {
         Mac.audio_stop()
         Mac.overlay(pill)
+    }
+}
+
+fn App.finishing(a: App) -> bool { a.state == .Closing || a.state == .Transcribing || a.state == .Cleaning }
+
+fn App.lock_hands_free(mut a: App) needs { Mac } {
+    a.hands_free = true
+    a.heard_at = Mac.now()
+}
+
+fn App.take_queued(mut a: App) -> Queued needs { Mac } {
+    let q = a.queued
+    a.queued = .None
+    match q {
+        .Wait(at) => if Mac.now() > at + press.DOUBLE_MS { .None } else { .Wait(at) }
+        _ => q
+    }
+}
+
+fn App.finish_session(mut a: App, pill: u32) needs { Mac } {
+    let q = a.take_queued()
+    if q == .None {
+        a.idle(pill)
+        return
+    }
+    a.state = .Idle
+    a.drop_draft()
+    a.start()
+    if a.state != .Listening {
+        if !a.offline { Mac.audio_stop() }
+        return
+    }
+    match q {
+        .Lock => {
+            a.lock_hands_free()
+            if !a.offline && !mode().hold && mode().taps == 2 { Mac.overlay(LISTENING) }
+        }
+        .Wait(at) => {
+            a.tapped = at
+            if !a.offline && !mode().hold && mode().taps == 2 { Mac.overlay(pill) }
+        }
+        .Held => {
+            if !a.offline && !mode().hold && mode().taps == 2 { Mac.overlay(pill) }
+        }
+        .None => {}
+    }
+}
+
+fn App.queue_press(mut a: App) needs { Mac } {
+    match a.queued {
+        .None => a.queued = .Held
+        .Wait(at) => a.queued = if Mac.now() > at + press.DOUBLE_MS { .Held } else { .Lock }
+        .Lock => a.queued = .None
+        .Held => {}
+    }
+}
+
+fn App.queue_release(mut a: App, held: u64) needs { Mac } {
+    if a.queued != .Held { return }
+    match press.release(mode(), held) {
+        .Lock => a.queued = .Lock
+        .Wait => a.queued = .Wait(Mac.now())
+        .Finish | .Drop => a.queued = .None
     }
 }
 
@@ -140,6 +215,9 @@ fn App.start(mut a: App) needs { Mac } {
     a.pressed = Mac.now()
     a.hands_free = false
     a.tapped = 0
+    a.heard_ms = 0
+    a.heard_at = a.pressed
+    a.queued = .None
     a.providers = usable(a.offline)
     a.piece_ms = 0
     a.pieces = []
@@ -226,7 +304,7 @@ fn App.maybe_clean(mut a: App) needs { Mac } {
     a.raw_at = Mac.now()
     if a.raw.is_empty() {
         Mac.log("nothing heard")
-        a.idle(HIDDEN)
+        a.finish_session(HIDDEN)
         return
     }
     a.state = .Cleaning
@@ -277,11 +355,11 @@ fn App.deliver(mut a: App, text: str, by: str) needs { Mac } {
     Mac.paste(text)
     Mac.log("pasted ${Mac.now() - a.released} ms after release: ${a.audio_ms} ms of audio in ${a.pieces.len()} pieces, speech ${e.stt_ms} ms, cleanup ${e.clean_ms} ms by $by")
     Mac.history(line)
-    a.idle(PASTED)
+    a.finish_session(PASTED)
 }
 
 /// No second tap came in time.
-fn App.tap_expired(a: App) -> bool needs { Mac } { a.tapped > 0 && Mac.now() - a.tapped > press.DOUBLE_MS }
+fn App.tap_expired(a: App) -> bool needs { Mac } { a.tapped > 0 && Mac.now() > a.tapped + press.DOUBLE_MS }
 
 /// While the user speaks: transcribe each phrase that ended in a pause.
 fn App.listen(mut a: App) needs { Mac } {
@@ -290,6 +368,13 @@ fn App.listen(mut a: App) needs { Mac } {
         return
     }
     let levels = levels_from(a.piece_ms)
+    if cut.last_loud(levels) is .Some(frame) {
+        let to = a.piece_ms + frame * cut.FRAME_MS
+        if to > a.heard_ms {
+            a.heard_ms = to
+            a.heard_at = Mac.now()
+        }
+    }
     a.check_draft(levels)
     if a.draft_ms == 0 && cut.paused(levels) { a.transcribe(a.piece_ms + levels.len() * cut.FRAME_MS) }
     if cut.at(levels) is .Some(frame) {
@@ -297,7 +382,12 @@ fn App.listen(mut a: App) needs { Mac } {
         // The model invents words on silence, so a silent stretch is dropped.
         if cut.peak(levels) > cut.SILENCE { a.piece(to) } else { a.piece_ms = to }
     }
-    if Mac.audio_full() { a.finish() }
+    if a.hands_free && !a.offline && Mac.now() >= a.heard_at + SILENCE_STOP_MS {
+        Mac.log("hands-free silence timeout")
+        if a.heard_ms == 0 { a.idle(HIDDEN) } else { a.finish() }
+    } else if Mac.audio_full() {
+        a.finish()
+    }
 }
 
 fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
@@ -305,10 +395,18 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         if a.state == .Listening && a.tap_expired() { a.idle(HIDDEN) }
         if a.state == .Idle { a.start() } else if a.state == .Listening && a.tapped > 0 {
             a.tapped = 0
-            a.hands_free = true
+            a.lock_hands_free()
             if !mode().hold { Mac.overlay(LISTENING) } // otherwise it is up since the first tap
-        } else if a.state == .Listening { a.finish() }
+        } else if a.state == .Listening {
+            a.finish()
+        } else if a.finishing() && !a.offline {
+            a.queue_press()
+        }
     } else if kind == RELEASE {
+        if a.finishing() && !a.offline {
+            a.queue_release(ident)
+            return
+        }
         if a.state != .Listening || a.hands_free { return }
         if a.offline {
             a.finish()
@@ -316,7 +414,7 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         }
         match press.release(mode(), ident) {
             .Finish => a.finish()
-            .Lock => a.hands_free = true
+            .Lock => a.lock_hands_free()
             .Wait => a.tapped = Mac.now()
             .Drop => a.idle(HIDDEN)
         }
@@ -324,6 +422,8 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         // 0 is Escape. 1 is another shortcut, which must not discard a dictation that already ended.
         Mac.log("cancelled")
         a.idle(HIDDEN)
+    } else if kind == CANCEL && a.finishing() && a.queued == .Held {
+        a.queued = .None
     } else if kind == FINISH && a.state == .Listening {
         a.finish()
     } else if kind == STT {

@@ -23,6 +23,16 @@ pub fn peak(levels: [f32]) -> f32 {
     top
 }
 
+/// End frame index (1-based) of the last frame above `SILENCE`, or `.None` if all frames are silent.
+pub fn last_loud(levels: [f32]) -> Option<u64> {
+    let i = levels.len()
+    while i > 0 {
+        i -= 1
+        if levels[i] > SILENCE { return .Some(i + 1) }
+    }
+    .None
+}
+
 fn quiet(levels: [f32], limit: f32) -> bool {
     for l in levels { if l > limit { return false } }
     true
@@ -155,4 +165,13 @@ test "quiet_tail detects 60 ms silence at release and handles short buffers" {
     assert !quiet_tail(v)
     v.push(0.001)
     assert quiet_tail(v)
+}
+
+test "last_loud finds the end of the latest speech frame" {
+    let empty: Vec<f32> = []
+    assert last_loud(empty).is_none()
+    let quiet_v: Vec<f32> = [0.001, 0.003, 0.0]
+    assert last_loud(quiet_v).is_none()
+    let mixed: Vec<f32> = [0.001, 0.05, 0.002, 0.004, 0.001, 0.001]
+    assert last_loud(mixed) == .Some(4)
 }
