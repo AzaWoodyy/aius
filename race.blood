@@ -24,7 +24,8 @@ pub fn is_transport_reject(why: str) -> bool {
 
 pub fn record_ok(h: Health, ms: u64) -> Health {
     let clamped = std.num.max(50, ms)
-    let ewma = if h.ewma_ms == 0 { clamped } else { (h.ewma_ms * 3 + clamped) / 4 }
+    // Discard outage-inflated EWMA when succeeding on a half-open recovery probe.
+    let ewma = if h.ewma_ms == 0 || h.open_until > 0 { clamped } else { (h.ewma_ms * 3 + clamped) / 4 }
     Health { ewma_ms: ewma, consec_fail: 0, open_until: 0 }
 }
 
@@ -51,9 +52,21 @@ pub fn record_slow(h: Health, now: u64, elapsed: u64, timed_out: bool) -> Health
 
 pub fn is_open(h: Health, now: u64) -> bool { h.open_until > 0 && now < h.open_until }
 
+pub fn is_half_open(h: Health, now: u64) -> bool { h.open_until > 0 && now >= h.open_until }
+
+/// Swaps two healthy providers only when the backup is clearly faster (>80 ms) and the primary is not due for a half-open recovery probe.
+pub fn should_swap(first: Health, second: Health, now: u64) -> bool {
+    if is_half_open(first, now) { return false }
+    first.ewma_ms > 0 && second.ewma_ms > 0 && second.ewma_ms + 80 < first.ewma_ms
+}
+
 pub fn hedge_ms(h: Health) -> u64 {
     if h.ewma_ms == 0 { return HEDGE_MS }
     std.num.min(HEDGE_MAX_MS, std.num.max(HEDGE_MIN_MS, h.ewma_ms * 3 / 2))
+}
+
+pub fn hedge_ms_at(h: Health, now: u64) -> u64 {
+    if is_half_open(h, now) { HEDGE_MS } else { hedge_ms(h) }
 }
 
 /// `elapsed` counts from the first request, `size` is the dictation's length in bytes.
@@ -125,9 +138,14 @@ test "adaptive hedge clamps EWMA and circuit breaker trips only on transport fai
     let kept = record_slow(fast, 1000, 40, false)
     assert kept.ewma_ms == 260 && kept.consec_fail == 0 && !is_open(kept, 1000)
 
-    // Repeated stalls raise EWMA and open the circuit breaker.
-    let s1 = record_slow(fast, 1000, 700, false)
+    // Repeated stalls raise EWMA and open the circuit breaker, then after cooldown the primary is probed again and recovers cleanly.
+    let backup = record_ok(Health {}, 500)
+    let s1 = record_slow(fast, 1000, 890, false)
     assert s1.ewma_ms > 260 && s1.consec_fail == 1 && !is_open(s1, 1000)
-    let s2 = record_slow(s1, 2000, 900, false)
-    assert s2.ewma_ms > s1.ewma_ms && is_open(s2, 2000)
+    let s2 = record_slow(s1, 2000, 1100, false)
+    assert s2.ewma_ms > 580 && is_open(s2, 2000)
+    assert !is_open(s2, 32_000) && is_half_open(s2, 32_000)
+    assert !should_swap(s2, backup, 32_000) && hedge_ms_at(s2, 32_000) == HEDGE_MS
+    let recovered = record_ok(s2, 260)
+    assert recovered.ewma_ms == 260 && !is_half_open(recovered, 32_300) && !should_swap(recovered, backup, 32_300)
 }

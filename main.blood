@@ -259,15 +259,11 @@ fn App.order_providers(a: App, avail: Vec<clean.Provider>, now: u64) -> Vec<clea
         if race.is_open(a.health_of(p.name), now) { open.push(p.clone()) }
         else { healthy.push(p.clone()) }
     }
-    // Swap two healthy providers only when both have EWMA samples and the backup is clearly faster (>80 ms).
-    if healthy.len() == 2 {
-        let e0 = a.health_of(healthy[0].name).ewma_ms
-        let e1 = a.health_of(healthy[1].name).ewma_ms
-        if e0 > 0 && e1 > 0 && e1 + 80 < e0 {
-            let first = healthy[1].clone()
-            let second = healthy[0].clone()
-            healthy = [first, second]
-        }
+    // Swap two healthy providers only when the backup is clearly faster (>80 ms) and the primary is not due for a recovery probe.
+    if healthy.len() == 2 && race.should_swap(a.health_of(healthy[0].name), a.health_of(healthy[1].name), now) {
+        let first = healthy[1].clone()
+        let second = healthy[0].clone()
+        healthy = [first, second]
     }
     for p in open { healthy.push(p.clone()) }
     healthy
@@ -282,7 +278,7 @@ fn App.start(mut a: App) needs { Mac } {
     a.heard_at = a.pressed
     a.queued = .None
     a.providers = a.order_providers(usable(a.offline), a.pressed)
-    a.hedge_ms = if a.providers.len() > 0 { race.hedge_ms(a.health_of(a.providers[0].name)) } else { race.HEDGE_MS }
+    a.hedge_ms = if a.providers.len() > 0 { race.hedge_ms_at(a.health_of(a.providers[0].name), a.pressed) } else { race.HEDGE_MS }
     a.piece_ms = 0
     a.levels_ms = 0
     a.cut_state.reset()
