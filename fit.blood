@@ -22,11 +22,46 @@ fn is_word_scalar(c: u32) -> bool {
 }
 
 fn is_no_leading_space_after(c: u32) -> bool {
-    is_space(c) || c == '(' || c == '[' || c == '{' || c == '"' || c == '\'' || c == 0x2019 || c == 0x2018 || c == 0x201C || c == 0x00AB || c == '/' || c == '`'
+    is_space(c) || c == '(' || c == '[' || c == '{' || c == '\'' || c == 0x2019 || c == 0x2018 || c == 0x201C || c == 0x00AB ||
+    c == '/' || c == '\\' || c == '-' || c == '@' || c == '#' || c == '=' || c == '_' || c == '$' || c == '~'
 }
 
 fn is_sentence_break(c: u32) -> bool {
-    c == '.' || c == '!' || c == '?' || c == ':' || c == '\n' || c == '\r' || c == 0x2026 || c == '"' || c == 0x00AB || c == 0x201C
+    c == '.' || c == '!' || c == '?' || c == ':' || c == '\n' || c == '\r' || c == 0x2026 || c == 0x00AB || c == 0x201C
+}
+
+fn is_zero_width(c: u32) -> bool { c == 0x200B || c == 0x200C || c == 0x200D || c == 0xFEFF }
+
+fn has_zero_width_lead(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 0xE2 || b == 0xEF { return true }
+    }
+    false
+}
+
+fn strip_zero_width(s: str) -> str {
+    if !has_zero_width_lead(s) { return s.clone() }
+    let out = ""
+    for c in s.chars() { if !is_zero_width(c) { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+fn current_line(before: str) -> str {
+    let start: u64 = 0
+    for i in 0..before.len() {
+        let b = before.byte(i)
+        if b == '\n' || b == '\r' { start = i + 1 }
+    }
+    before[start..before.len()].clone()
+}
+
+/// True when a symmetric delimiter (`"` or `` ` ``) has an odd count on the current line, meaning the last one opens a span.
+fn is_open_sym(before: str, delim: u32) -> bool {
+    let line = current_line(before)
+    let count: u64 = 0
+    for c in line.chars() { if c == delim { count += 1 } }
+    count % 2 == 1
 }
 
 fn first_scalar(s: str) -> Option<u32> {
@@ -65,10 +100,10 @@ fn is_upper_scalar(c: u32) -> bool {
 fn is_proper_noun(word: str) -> bool {
     match word {
         "I" | "Paris" | "France" | "Lyon" | "Marseille" | "Europe" | "London" | "Apple" | "Google" |
-        "Claude" | "Gemini" | "Python" | "Rust" | "Blood" | "Slack" | "Linear" | "Figma" | "Notion" |
-        "Xcode" | "Safari" | "Chrome" | "Electron" | "Whisper" | "Cerebras" | "Groq" | "Raycast" |
-        "Paul" | "Julie" | "Anouk" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" |
-        "Saturday" | "Sunday" => true,
+        "Microsoft" | "Amazon" | "Meta" | "Claude" | "Gemini" | "Python" | "Rust" | "Blood" | "Linux" |
+        "Docker" | "Slack" | "Linear" | "Figma" | "Notion" | "Xcode" | "Safari" | "Chrome" | "Electron" |
+        "Whisper" | "Cerebras" | "Groq" | "Raycast" | "Monday" | "Tuesday" | "Wednesday" | "Thursday" |
+        "Friday" | "Saturday" | "Sunday" => true,
         _ => false,
     }
 }
@@ -130,39 +165,55 @@ fn lower_first(s: str) -> str {
     out
 }
 
-/// A markdown bullet, quote, or heading prefix at the start of the current line (e.g. `- `, `• `, `## `, `> `).
-fn is_line_prefix(before: str) -> bool {
-    let line_start: u64 = 0
-    for i in 0..before.len() {
-        let b = before.byte(i)
-        if b == '\n' || b == '\r' { line_start = i + 1 }
+fn trim_hspaces(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    // Advance/retreat only over horizontal spaces (ASCII `' '`/`'\t'` or UTF-8 U+00A0/U+202F).
+    for c in s.chars() {
+        if !is_hspace(c) { break }
+        start += if c < 0x80 { 1 } else if c < 0x800 { 2 } else { 3 }
     }
-    let tail = before[line_start..before.len()]
-    let seen_marker = false
-    let seen_space = false
-    let is_hash = false
-    for c in tail.chars() {
-        if !seen_marker {
-            if is_hspace(c) { continue }
-            if c == '-' || c == '*' || c == '>' || c == '#' || c == 0x2022 {
-                seen_marker = true
-                is_hash = c == '#'
-            } else {
-                return false
-            }
-        } else if !seen_space {
-            if is_hash && c == '#' { continue }
-            if is_hspace(c) { seen_space = true } else { return false }
-        } else if !is_hspace(c) {
-            return false
-        }
+    if start >= end { return "" }
+    let trimmed_end = start
+    let pos = start
+    for c in s[start..end].chars() {
+        let step: u64 = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        pos += step
+        if !is_hspace(c) { trimmed_end = pos }
     }
-    seen_marker && seen_space
+    s[start..trimmed_end].clone()
 }
 
-fn is_mid_sentence(before: str) -> bool {
-    if is_line_prefix(before) { return false }
-    if last_non_hspace(before) is .Some(c) { !is_sentence_break(c) } else { false }
+fn all_ascii(s: str, ch: u8) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) != ch { return false } }
+    true
+}
+
+/// A list item, task box, heading, quote, code comment, or shell prompt at the start of the current line.
+fn is_line_prefix(before: str, kind: AppKind) -> bool {
+    let line = current_line(before)
+    let ends_space = if last_scalar(line) is .Some(c) { is_hspace(c) } else { false }
+    if !ends_space { return false }
+    let t = trim_hspaces(line)
+    if t.is_empty() { return false }
+    if t == "-" || t == "*" || t == ">" || t == "\u{2022}" || t == "$" || t == "%" { return true }
+    if t == "- [ ]" || t == "- [x]" || t == "- [X]" || t == "* [ ]" || t == "* [x]" || t == "* [X]" { return true }
+    if all_ascii(t, '#') { return true }
+    if t.len() >= 2 && all_ascii(t, '/') { return true }
+    if last_scalar(t) is .Some(last) {
+        if last == 0x276F || last == 0x279C { return true } // ❯ or ➜ prompt glyph
+        if kind == .Terminal && (last == '%' || last == '$') { return true }
+    }
+    false
+}
+
+fn is_mid_sentence(before: str, kind: AppKind) -> bool {
+    if is_line_prefix(before, kind) { return false }
+    if last_non_hspace(before) is .Some(c) {
+        if c == '"' { return !is_open_sym(before, '"') }
+        !is_sentence_break(c)
+    } else { false }
 }
 
 fn is_single_sentence(s: str) -> bool {
@@ -185,8 +236,14 @@ fn is_short_single_phrase(s: str) -> bool {
 }
 
 fn inside_delim(before: str, after: str) -> bool {
-    let open = if last_non_hspace(before) is .Some(c) { c == '(' || c == '[' || c == '"' || c == '`' || c == 0x00AB || c == 0x201C } else { false }
-    let close = if first_non_hspace(after) is .Some(c) { c == ')' || c == ']' || c == '"' || c == '`' || c == 0x00BB || c == 0x201D } else { false }
+    let open = if last_non_hspace(before) is .Some(c) {
+        if c == '"' || c == '`' { is_open_sym(before, c) }
+        else { c == '(' || c == '[' || c == 0x00AB || c == 0x201C }
+    } else { false }
+    let close = if first_non_hspace(after) is .Some(c) {
+        if c == '"' || c == '`' { is_open_sym(before, c) }
+        else { c == ')' || c == ']' || c == 0x00BB || c == 0x201D }
+    } else { false }
     open || close
 }
 
@@ -196,6 +253,9 @@ fn continues_after(after: str) -> bool {
 
 fn should_drop_period(before: str, after: str, app_kind: AppKind, s: str) -> bool {
     if s.len() <= 1 || !s.ends_with(".") || s.ends_with("..") { return false }
+    if last_scalar(s[0..s.len() - 1]) is .Some(prev) {
+        if is_space(prev) || prev == '/' || prev == '\\' { return false }
+    }
     match app_kind {
         .Search | .Terminal => is_single_sentence(s)
         .Prose | .Code => is_short_single_phrase(s) && (inside_delim(before, after) || continues_after(after))
@@ -225,15 +285,20 @@ fn normalize_dev_typography(s: str) -> str {
 pub fn stitch(before: str, after: str, kind: AppKind, user_names: [aius.names.Name], text: str) -> str {
     let t = text.trim().clone()
     if t.is_empty() { return "" }
+    let bef = strip_zero_width(before)
+    let aft = strip_zero_width(after)
     if kind == .Terminal || kind == .Code { t = normalize_dev_typography(t) }
-    if should_drop_period(before, after, kind, t) { t = t[0..t.len() - 1].clone() }
-    if is_mid_sentence(before) && !keep_capital(t, user_names) { t = lower_first(t) }
-    let need_lead = if last_scalar(before) is .Some(b) {
+    if should_drop_period(bef, aft, kind, t) { t = t[0..t.len() - 1].clone() }
+    if is_mid_sentence(bef, kind) && !keep_capital(t, user_names) { t = lower_first(t) }
+    let need_lead = if last_scalar(bef) is .Some(b) {
         let starts_punct = if first_scalar(t) is .Some(fc) { fc == ',' || fc == '.' || fc == ')' || fc == ']' || fc == '}' } else { false }
-        !is_no_leading_space_after(b) && !starts_punct
+        let open_quote = (b == '"' || b == '`') && is_open_sym(bef, b)
+        !open_quote && !is_no_leading_space_after(b) && !starts_punct
     } else { false }
-    let need_trail = if first_scalar(after) is .Some(a) {
-        let ends_open = if last_scalar(t) is .Some(lc) { is_no_leading_space_after(lc) } else { true }
+    let need_trail = if first_scalar(aft) is .Some(a) {
+        let ends_open = if last_scalar(t) is .Some(lc) {
+            ((lc == '"' || lc == '`') && is_open_sym(t, lc)) || is_no_leading_space_after(lc)
+        } else { true }
         is_word_scalar(a) && !ends_open
     } else { false }
     if !need_lead && !need_trail { return t }
@@ -323,4 +388,37 @@ test "ASCII-safe typography normalization is scoped to terminal and code only" {
     assert stitch("let msg = \"", "\"", .Code, none, "C’est\u{00A0}bon.") == "C'est bon"
     assert stitch("", "", .Code, none, "foo(“bar”)\u{202F};") == "foo(\"bar\") ;"
     assert stitch("", "", .Prose, none, "C’est génial\u{202F}!") == "C’est génial\u{202F}!"
+}
+
+test "shell path arguments, glue chars, symmetric quotes, prompts, and zero-width placeholders" {
+    let none: Vec<aius.names.Name> = []
+    let dict = aius.names.parse("Paul\n")
+    // S1: shell arguments ending in `.` keep the dot.
+    assert stitch("", "", .Terminal, none, "git add .") == "git add ."
+    assert stitch("", "", .Terminal, none, "docker build .") == "docker build ."
+    assert stitch("", "", .Terminal, none, "ls ./.") == "ls ./."
+    // S2: glue characters never insert a leading space.
+    assert stitch("git commit --", "", .Terminal, none, "Amend.") == "amend"
+    assert stitch("@", "", .Prose, dict, "Paul") == "Paul"
+    assert stitch("--message=", "", .Terminal, none, "Fix.") == "fix"
+    assert stitch("peut-", "", .Prose, none, "Être.") == "être."
+    assert stitch("$", "", .Terminal, none, "HOME") == "HOME"
+    assert stitch("user_", "", .Code, none, "Id.") == "id."
+    // S3: symmetric quotes and backticks distinguish open vs closed by line parity.
+    assert stitch("Utilise `foo` ", "", .Prose, none, "Dans le code.") == "dans le code."
+    assert stitch("Il a dit \"oui\"", "", .Prose, none, "Et il part.") == " et il part."
+    assert stitch("Il a dit \"", "\"", .Prose, none, "Bonjour.") == "Bonjour"
+    assert stitch("Run `", "` now", .Prose, none, "Cargo test.") == "cargo test"
+    assert stitch("Il a dit ", "demain", .Prose, none, "\"bonjour\"") == "\"bonjour\" "
+    // S4: code comments, task checkboxes, and shell/agent prompts keep initial capital; prose %/$ stay mid-sentence.
+    assert stitch("// ", "", .Code, none, "Vérifie le cache.") == "Vérifie le cache."
+    assert stitch("- [ ] ", "", .Prose, none, "Ajouter un test.") == "Ajouter un test."
+    assert stitch("- [x] ", "", .Prose, none, "Fait.") == "Fait."
+    assert stitch("~ % ", "", .Terminal, none, "Vérifie les logs. Ensuite lance les tests.") == "Vérifie les logs. Ensuite lance les tests."
+    assert stitch("❯ ", "", .Terminal, none, "Corrige le bug.") == "Corrige le bug"
+    assert stitch("Remise de 15% ", "", .Prose, none, "Sur le total.") == "sur le total."
+    // S5: zero-width placeholders in empty rich-text editors behave as empty.
+    assert stitch("\u{200B}", "\u{FEFF}", .Prose, none, "Bonjour.") == "Bonjour."
+    // S6: universal brand preserved; personal names rely on user dictionary.
+    assert stitch("Je travaille avec ", "", .Prose, none, "Microsoft.") == "Microsoft."
 }
