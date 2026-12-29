@@ -14,6 +14,7 @@ extern service Mac {
     fn audio_stop() = "mac_audio_stop"
     fn audio_hold() = "mac_audio_hold"
     fn audio_file(path: [u8]) -> bool = "mac_audio_file"
+    fn audio_full() -> bool = "mac_audio_full"
     fn audio_ms() -> u64 = "mac_audio_ms"
     fn levels(from_ms: u64, mut out: [f32]) -> u64 = "mac_levels"
     fn stt_load(path: [u8]) = "mac_stt_load"
@@ -51,7 +52,6 @@ struct Entry { raw: str, clean: str, by: str, audio_ms: u64, stt_ms: u64, clean_
 struct App {
     /// Reads a recording and prints, instead of the microphone and the front app.
     offline: bool
-    whole: bool
     providers: Vec<clean.Provider>
     state: State = .Idle
     session: u64 = 0
@@ -207,16 +207,23 @@ fn App.listen(mut a: App) needs { Mac } {
     let levels = levels_from(a.piece_ms)
     let n = levels.len()
     if !a.offline && n > 0 { Mac.overlay_level(levels[n - 1]) }
-    if a.whole { return }
-    if cut.at(levels) is .Some(frame) { a.piece(a.piece_ms + frame * cut.FRAME_MS) }
+    if cut.at(levels) is .Some(frame) {
+        let to = a.piece_ms + frame * cut.FRAME_MS
+        // The model invents words on silence, so a silent stretch is dropped.
+        if cut.peak(levels) > cut.SILENCE { a.piece(to) } else { a.piece_ms = to }
+    }
+    if Mac.audio_full() { a.finish() }
 }
 
 fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
     if kind == PRESS {
         if a.state == .Idle { a.start() } else if a.state == .Listening { a.finish() }
-    } else if kind == RELEASE && a.state == .Listening {
-        if !a.offline && !a.hands_free && Mac.now() - a.pressed < TAP_MS { a.hands_free = true } else if !a.hands_free { a.finish() }
-    } else if kind == CANCEL && a.state != .Idle && !(a.hands_free && ident == 1) {
+    } else if kind == RELEASE {
+        // A refused microphone leaves its message up while the keys are down.
+        if a.state == .Idle && !a.offline { Mac.overlay(0) }
+        if a.state != .Listening || a.hands_free { return }
+        if !a.offline && ident < TAP_MS { a.hands_free = true } else { a.finish() }
+    } else if kind == CANCEL && a.state != .Idle {
         Mac.log("cancelled")
         a.idle()
     } else if kind == STT {
@@ -239,7 +246,7 @@ pub fn main() -> u8 {
         for p in clean.providers() { if Mac.key(p.name) { ready.push(p.clone()) } }
         let home = std.sys.Env.var("HOME") ?? ""
         Mac.stt_load(std.sys.Env.var("DICTE_MODEL") ?? "$home/Library/Application Support/Dicte/model.gguf")
-        let a = App { offline, whole: args.contains("--whole"), providers: ready }
+        let a = App { offline, providers: ready }
         let loaded = false
         loop {
             let ident: u64 = 0
@@ -252,7 +259,10 @@ pub fn main() -> u8 {
                 loaded = ident == 1
                 Mac.log(if loaded { "speech model ready, ${a.providers.len()} providers" } else { "speech model missing" })
                 if offline {
-                    if !loaded || !Mac.audio_file(args[0]) { return 1 }
+                    if !loaded || !Mac.audio_file(args[0]) {
+                        Mac.close()
+                        return 1
+                    }
                     a.start()
                 }
             } else if loaded {

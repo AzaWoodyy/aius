@@ -9,7 +9,7 @@
 #include "transcribe.h"
 
 enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_CANCEL, EV_QUIT, EV_STT, EV_HTTP, EV_READY };
-enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 30 };
+enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 30, MAX_RATE = 192000 };
 
 static NSString *str(const uint8_t *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
@@ -68,7 +68,7 @@ static bool mic_open(void) {
     if (engine.isRunning) return true;
     engine = [AVAudioEngine new];
     AVAudioFormat *hw = [engine.inputNode outputFormatForBus:0];
-    if (hw.sampleRate < 8000 || hw.channelCount == 0) { engine = nil; return false; }
+    if (hw.sampleRate < 8000 || hw.sampleRate > MAX_RATE || hw.channelCount == 0) { engine = nil; return false; }
     rate = hw.sampleRate;
     const uint64_t cap = (uint64_t)(rate * MAX_SECONDS);
     AVAudioSinkNode *sink = [[AVAudioSinkNode alloc] initWithReceiverBlock:^OSStatus(const AudioTimeStamp *t, AVAudioFrameCount n, const AudioBufferList *in) {
@@ -79,14 +79,17 @@ static bool mic_open(void) {
         }
         return noErr;
     }];
+    @try { // a headset that changes profile makes these raise instead of returning an error
     [engine attachNode:sink];
     [engine connect:engine.inputNode to:sink format:hw]; // one buffer per channel, the first is kept
     NSError *e = nil;
     if (![engine startAndReturnError:&e]) { engine = nil; return false; }
+    } @catch (NSException *x) { engine = nil; return false; }
     return true;
 }
 
 bool mac_audio_start(void) {
+    if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) return false;
     // Rewinding is only safe while the audio thread is stopped, so a warm microphone keeps appending.
     if (engine.isRunning && atomic_load(&written) > (uint64_t)(rate * MAX_SECONDS / 2)) mic_close();
     if (!engine.isRunning) {
@@ -104,6 +107,9 @@ void mac_audio_stop(void) {
 }
 void mac_audio_hold(void) { mic_use++; }
 uint64_t mac_audio_ms(void) { return (uint64_t)((atomic_load(&written) - session_start) * 1000 / rate); }
+
+// The buffer has one second left.
+bool mac_audio_full(void) { return atomic_load(&written) + (uint64_t)rate > (uint64_t)(rate * MAX_SECONDS); }
 
 // One RMS level per 20 ms from `from_ms` on.
 size_t mac_levels(uint64_t from_ms, float *out, size_t cap) {
@@ -149,8 +155,15 @@ static NSMutableDictionary<NSNumber *, NSString *> *texts;
 static NSString *run_stt(const float *pcm, int n) {
     struct transcribe_run_params p;
     transcribe_run_params_init(&p);
-    p.transcript_style = getenv("DICTE_VERBATIM") ? TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM : TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
-    if (!stt || n <= 0 || transcribe_run(stt, pcm, n, &p) != TRANSCRIBE_OK) return nil;
+    p.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
+    if (!stt || n <= 0) return nil;
+    int status = transcribe_run(stt, pcm, n, &p);
+    if (status != TRANSCRIBE_OK) {
+        NSData *d = [[NSString stringWithFormat:@"speech model: %s", transcribe_status_string(status)] dataUsingEncoding:NSUTF8StringEncoding];
+        mac_log(d.bytes, d.length);
+        // These two stop early but keep what was understood.
+        if (status != TRANSCRIBE_ERR_OUTPUT_TRUNCATED && status != TRANSCRIBE_ERR_OUTPUT_REPETITION) return nil;
+    }
     const char *t = transcribe_full_text(stt);
     return t ? [@(t) stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
 }
@@ -336,17 +349,24 @@ void mac_overlay_level(float level) {
 
 // ---- hotkey: control and option held together, watched without ever swallowing a key ----
 static bool held, hotkey_ready;
+// Another key or modifier joined in: this is some other shortcut, until every modifier is up.
+static bool foreign;
+static NSTimeInterval held_since;
 
+// A release carries how long the keys were down, timed by the keyboard and not by a busy main thread.
 static void on_key(NSEvent *e) {
     if (e.type == NSEventTypeKeyDown) {
         if (e.keyCode == 53) post(EV_CANCEL, 0);
-        else if (held) { held = false; post(EV_CANCEL, 1); }
+        else if (held) { held = false; foreign = true; post(EV_CANCEL, 0); }
         return;
     }
-    NSEventModifierFlags f = e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagShift);
-    bool both = f == (NSEventModifierFlagControl | NSEventModifierFlagOption);
-    if (both && !held) { held = true; post(EV_PRESS, 0); }
-    else if (!both && held) { held = false; post(EV_RELEASE, 0); }
+    const NSEventModifierFlags pair = NSEventModifierFlagControl | NSEventModifierFlagOption;
+    NSEventModifierFlags f = e.modifierFlags & (pair | NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    if (f == 0) foreign = false;
+    if (f & ~pair) foreign = true;
+    uint64_t ms = (uint64_t)((e.timestamp - held_since) * 1000);
+    if (f == pair && !held && !foreign) { held = true; held_since = e.timestamp; post(EV_PRESS, 0); }
+    else if (f != pair && held) { held = false; post(foreign && ms < 300 ? EV_CANCEL : EV_RELEASE, ms); }
 }
 // The system delivers keys only once Accessibility is granted, so this is retried until it is.
 static void hotkey_try(void) {
@@ -370,7 +390,7 @@ void mac_init(bool ui) {
     texts = [NSMutableDictionary new];
     statuses = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
-    samples = calloc((size_t)192000 * MAX_SECONDS, sizeof(float)); // pages are only used once written
+    samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
     stt_queue = dispatch_queue_create("dicte.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     c.timeoutIntervalForRequest = 15;
