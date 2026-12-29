@@ -1764,7 +1764,7 @@ void status_set_overlay(uint32_t state) {
     }
     [m addItem:copy];
 
-    NSString *active_svc = key_known(@"cerebras") ? @"Cerebras" : key_known(@"groq") ? @"Groq" : nil;
+    NSString *active_svc = key_known(@"aius") ? @"Aius" : key_known(@"cerebras") ? @"Cerebras" : key_known(@"groq") ? @"Groq" : nil;
     NSString *clean_title = (cleanup_on() && active_svc) ? [NSString stringWithFormat:@"Nettoyer le texte (%@)", active_svc] : @"Nettoyer le texte";
     NSMenuItem *clean = [m addItemWithTitle:clean_title action:@selector(toggle_cleanup) keyEquivalent:@""];
     clean.target = self;
