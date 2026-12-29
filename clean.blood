@@ -75,9 +75,9 @@ pub fn accept(status: i32, body: str, raw: str) -> Option<str> {
 }
 
 test "the request carries the dictation as JSON text" {
-    let r = std.json.decode<Request>(request("m", "Handy, T3", "dis \"oui\"\nà Zoé"))?
+    let r = std.json.decode<Request>(request("m", "Anouk, Kerguelen", "dis \"oui\"\nà Zoé"))?
     assert r.messages[1].content == "dis \"oui\"\nà Zoé"
-    assert r.messages[0].content.starts_with("Tu réécris") && r.messages[0].content.ends_with(": Handy, T3.")
+    assert r.messages[0].content.starts_with("Tu réécris") && r.messages[0].content.ends_with(": Anouk, Kerguelen.")
 }
 
 test "accepts a finished answer and ignores fields it does not know" {

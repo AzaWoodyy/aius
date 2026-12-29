@@ -61,6 +61,7 @@ void overlay_make(void) {
     display = [v displayLinkWithTarget:ticker selector:@selector(tick:)];
     display.paused = YES;
     [display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    for (int d = 0; d < 2; d++) overlay_preview(d);
 }
 
 // ---- drawing, straight into pixels: a curve is a height per column, so a glow is only a distance ----
@@ -146,6 +147,19 @@ static CGImageRef draw(const ScopeView *w, float scale, bool dots, bool still) C
     CGDataProviderRelease(data);
     CGColorSpaceRelease(space);
     return image;
+}
+
+NSImage *overlay_preview(bool dots) {
+    static NSImage *kept[2];
+    if (!kept[dots] && state == HIDDEN) { // the wave has one state, which a dictation may be using
+        const ScopeView *w = NULL;
+        scope_restart();
+        for (int i = 0; i < 96; i++) w = scope_advance(1 / 60.0f, SCOPE_VOICE, -26 + 8 * sinf(i * 0.35f), dots, false);
+        CGImageRef image = draw(w, 2, dots, false);
+        kept[dots] = [[NSImage alloc] initWithCGImage:image size:NSMakeSize(WIDTH, HEIGHT)];
+        CGImageRelease(image);
+    }
+    return kept[dots];
 }
 
 static void overlay_frame(double t) {

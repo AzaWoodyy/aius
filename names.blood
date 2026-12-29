@@ -1,5 +1,5 @@
 /// The user's own names. One line of `mots.txt` is a name, or a name and what is heard instead
-/// of it: `Handy = Andy, Andi`.
+/// of it: `Anouk = Anouka, Anouque`.
 namespace aius.names
 
 pub struct Name { pub name: str, pub heard: Vec<str> }
@@ -27,7 +27,7 @@ fn ambiguous(heard: str) -> bool {
     letters <= 2
 }
 
-/// The names for the prompt, each with its ambiguous forms: `Air (parfois transcrit "R"), Raycast`.
+/// The names for the prompt, each with its ambiguous forms: `Air (parfois transcrit "R"), Kerguelen`.
 pub fn prompt(names: Vec<Name>) -> str {
     let all: Vec<str> = []
     for n in names {
@@ -72,17 +72,17 @@ pub fn fix(text: str, names: Vec<Name>) -> str {
 }
 
 test "replaces whole heard words only" {
-    let n = parse("Handy = Andy, Andi\n\nRaycast\n")
-    assert prompt(n) == "Handy, Raycast"
-    assert fix("Andy, l'Andi et Andyman. Sandy ? Andy", n) == "Handy, l'Handy et Andyman. Sandy ? Handy"
-    assert fix("Andyé", n) == "Andyé"
+    let n = parse("Anouk = Anouka, Anouque\n\nKerguelen\n")
+    assert prompt(n) == "Anouk, Kerguelen"
+    assert fix("Anouka, l'Anouque et Anoukaman. Banouka ? Anouka", n) == "Anouk, l'Anouk et Anoukaman. Banouka ? Anouk"
+    assert fix("Anoukaé", n) == "Anoukaé"
     assert fix("", n) == ""
 }
 
 test "case does not matter, and one or two letters are left to the language model" {
-    let n = parse("Air = R\nHex = X, Aix\nretrigger = au trigger")
-    assert fix("Au trigger de R et aix", n) == "retrigger de R et Hex"
-    assert prompt(n) == "Air (parfois transcrit \"R\"), Hex (parfois transcrit \"X\"), retrigger"
+    let n = parse("Air = R\nIxe = X, Aix\nretrigger = au trigger")
+    assert fix("Au trigger de R et aix", n) == "retrigger de R et Ixe"
+    assert prompt(n) == "Air (parfois transcrit \"R\"), Ixe (parfois transcrit \"X\"), retrigger"
     let accents = parse("Dès = dé")
     assert fix("un dé", accents) == "un dé"
     assert prompt(accents) == "Dès (parfois transcrit \"dé\")"

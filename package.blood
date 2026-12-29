@@ -5,12 +5,12 @@ Package {
     ffi: Ffi {
         symbols: ["mac_*"]
         macos: Link {
-            c_sources: ["native/mac.m", "native/overlay.m", "native/scope.c", "native/dictionary.m"]
+            c_sources: ["native/mac.m", "native/overlay.m", "native/scope.c", "native/shortcut.m", "native/controls.m", "native/settings.m"]
             include_dirs: ["vendor/include", "native"]
             c_flags: ["-O2", "-std=c23", "-fobjc-arc"]
             lib_dirs: ["vendor/lib"]
             libs: ["transcribe", "ggml", "ggml-cpu", "ggml-metal", "ggml-base", "c++"]
-            frameworks: ["AppKit", "AVFoundation", "Accelerate", "Foundation", "Metal", "MetalKit", "QuartzCore", "CoreGraphics", "ApplicationServices"]
+            frameworks: ["AppKit", "AVFoundation", "Accelerate", "Foundation", "Metal", "MetalKit", "QuartzCore", "CoreGraphics", "ApplicationServices", "Carbon", "ServiceManagement"]
         }
     }
 }

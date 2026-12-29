@@ -1,6 +1,11 @@
 #pragma once
 #import <AppKit/AppKit.h>
 
+/// Events for the Blood code. These values are in main.blood too.
+enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_CANCEL, EV_QUIT, EV_STT, EV_HTTP, EV_READY };
+void post(uint32_t kind, uint64_t ident);
+void note(NSString *line);
+
 /// Loudness of the last 30 ms, dBFS.
 float audio_loudness(void);
 
@@ -8,6 +13,29 @@ void overlay_make(void);
 /// The wave's style: dots, or else silk. Kept in the user's preferences.
 bool overlay_dots(void);
 void overlay_set_dots(bool dots);
+/// A still of each style.
+NSImage *overlay_preview(bool dots);
 
-NSString *words_path(void);
-void dictionary_open(void);
+/// Starts watching the shortcut. Called again until Accessibility is granted.
+void shortcut_try(void);
+/// What to print on the key caps, for example ⌃ and ⌥.
+NSArray<NSString *> *shortcut_caps(void);
+/// Reads the next keys pressed in the app's window. `shown` gets them as they go down. `done` gets nil once they are the shortcut or Escape was pressed.
+void shortcut_record(void (^shown)(NSArray<NSString *> *caps), void (^done)(void), void (^refused)(NSString *why));
+void shortcut_record_stop(void);
+bool shortcut_hold(void);
+/// Taps that start a hands-free dictation: 1, 2, or 0 for never.
+NSInteger shortcut_taps(void);
+/// One of the two ways must stay, so turning the last one off turns the other one on.
+void shortcut_set_hold(bool on);
+void shortcut_set_taps(NSInteger taps);
+
+NSString *data_path(NSString *name);
+bool cleanup_on(void);
+void cleanup_set(bool on);
+bool key_known(NSString *service);
+/// Checks the key with its service, then keeps it in the Keychain. `done` gets nil, or what went wrong.
+void key_save(NSString *service, NSString *key, void (^done)(NSString *why));
+
+enum { PAGE_GENERAL, PAGE_DICTIONARY, PAGE_HISTORY, PAGE_CLEANUP };
+void settings_open(NSInteger page);

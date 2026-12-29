@@ -1,0 +1,39 @@
+/// What the shortcut does, from how long it was held and how the user chose to dictate.
+namespace aius.press
+
+/// A press shorter than this is a tap.
+pub const TAP_MS: u64 = 300
+/// The longest gap between the two taps of a double tap.
+pub const DOUBLE_MS: u64 = 350
+
+/// `hold`: speak while the keys are down. `taps`: how many taps start a hands-free dictation, 0 for never.
+@derive(Copy)
+pub struct Mode { pub hold: bool, pub taps: u32 }
+
+/// `Lock` keeps listening until the next press. `Wait` keeps listening while a second tap may still come.
+@derive(Copy, Eq)
+pub enum Then { Finish, Lock, Wait, Drop }
+
+/// The keys went up after `held` ms, on the first press of a dictation.
+pub fn release(m: Mode, held: u64) -> Then {
+    if m.hold && held >= TAP_MS { return .Finish }
+    if m.taps == 1 { return .Lock }
+    if m.taps == 2 && held < TAP_MS { return .Wait }
+    .Drop
+}
+
+test "holding pastes on release, whatever the taps do" {
+    for taps in [0u32, 1, 2] { assert release(Mode { hold: true, taps }, 300) == .Finish }
+}
+
+test "a tap locks, waits for a second one, or is dropped" {
+    assert release(Mode { hold: true, taps: 0 }, 299) == .Drop
+    assert release(Mode { hold: true, taps: 1 }, 299) == .Lock
+    assert release(Mode { hold: true, taps: 2 }, 299) == .Wait
+}
+
+test "without holding, a long press is one tap and never half of a double tap" {
+    assert release(Mode { hold: false, taps: 1 }, 2000) == .Lock
+    assert release(Mode { hold: false, taps: 2 }, 100) == .Wait
+    assert release(Mode { hold: false, taps: 2 }, 2000) == .Drop
+}

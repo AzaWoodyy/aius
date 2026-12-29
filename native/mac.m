@@ -9,7 +9,6 @@
 #include "native.h"
 #include "transcribe.h"
 
-enum { EV_NONE, EV_PRESS, EV_RELEASE, EV_CANCEL, EV_QUIT, EV_STT, EV_HTTP, EV_READY };
 enum { MAX_SECONDS = 900, IDLE_MIC_SECONDS = 30, MAX_RATE = 192000 };
 
 static NSString *str(const uint8_t *p, size_t n) {
@@ -18,7 +17,7 @@ static NSString *str(const uint8_t *p, size_t n) {
 
 // ---- events: any thread posts, the main thread reads ----
 static NSMutableArray<NSArray *> *queue;
-static void post(uint32_t kind, uint64_t ident) {
+void post(uint32_t kind, uint64_t ident) {
     @synchronized(queue) { [queue addObject:@[ @(kind), @(ident) ]]; }
     dispatch_async(dispatch_get_main_queue(), ^{
         [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
@@ -26,6 +25,7 @@ static void post(uint32_t kind, uint64_t ident) {
     });
 }
 
+uint64_t mac_date(void) { return (uint64_t)NSDate.date.timeIntervalSince1970; }
 uint64_t mac_now(void) { return (uint64_t)(CACurrentMediaTime() * 1000); }
 
 // ---- log and history, in files only the user can read ----
@@ -38,21 +38,24 @@ static void append(NSString *path, NSString *line) {
     write(fd, d.bytes, d.length);
     close(fd);
 }
-void mac_log(const uint8_t *p, size_t n) {
+void note(NSString *line) {
     NSDateFormatter *f = [NSDateFormatter new];
     f.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
     append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs/Aius/aius.log"],
-           [NSString stringWithFormat:@"%@ %@", [f stringFromDate:NSDate.date], str(p, n)]);
+           [NSString stringWithFormat:@"%@ %@", [f stringFromDate:NSDate.date], line]);
 }
+void mac_log(const uint8_t *p, size_t n) { note(str(p, n)); }
+
+NSString *data_path(NSString *name) { return [[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Aius"] stringByAppendingPathComponent:name]; }
 // The user's own words, one per line, in a file they can edit.
 size_t mac_words(uint8_t *out, size_t cap) {
-    NSData *d = [NSData dataWithContentsOfFile:words_path()];
-    if (d.length > cap) return 0;
+    NSData *d = [NSData dataWithContentsOfFile:data_path(@"mots.txt")];
+    if (d.length > cap) { note(@"mots.txt is too long"); return 0; }
     memcpy(out, d.bytes, d.length);
     return d.length;
 }
 void mac_history(const uint8_t *p, size_t n) {
-    append([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Aius/history.jsonl"], str(p, n));
+    append(data_path(@"history.jsonl"), str(p, n));
 }
 
 // ---- microphone: a sink node hands over each hardware buffer, so nothing is still in flight on release ----
@@ -169,8 +172,7 @@ static NSString *run_stt(const float *pcm, int n) {
     if (!stt || n <= 0) return nil;
     int status = transcribe_run(stt, pcm, n, &p);
     if (status != TRANSCRIBE_OK) {
-        NSData *d = [[NSString stringWithFormat:@"speech model: %s", transcribe_status_string(status)] dataUsingEncoding:NSUTF8StringEncoding];
-        mac_log(d.bytes, d.length);
+        note([NSString stringWithFormat:@"speech model: %s", transcribe_status_string(status)]);
         // These two stop early but keep what was understood.
         if (status != TRANSCRIBE_ERR_OUTPUT_TRUNCATED && status != TRANSCRIBE_ERR_OUTPUT_REPETITION) return nil;
     }
@@ -233,28 +235,43 @@ static NSURLSession *web;
 static NSMutableDictionary<NSString *, NSString *> *keys;
 static NSMutableDictionary<NSNumber *, NSNumber *> *statuses;
 
-bool mac_key(const uint8_t *p, size_t n) {
+static NSString *const KEYCHAIN = @"dictation-relay";
+static NSMutableDictionary<NSString *, NSString *> *bases;
+
+static NSData *security(NSArray<NSString *> *arguments, NSString *input) {
     NSTask *t = [NSTask new];
     t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/security"];
-    t.arguments = @[ @"find-generic-password", @"-s", @"dictation-relay", @"-a", str(p, n), @"-w" ];
-    NSPipe *out = [NSPipe pipe];
+    t.arguments = arguments;
+    NSPipe *in = [NSPipe pipe], *out = [NSPipe pipe];
+    t.standardInput = in;
     t.standardOutput = out;
     t.standardError = NSFileHandle.fileHandleWithNullDevice;
-    if (![t launchAndReturnError:nil]) return false;
+    if (![t launchAndReturnError:nil]) return nil;
+    [in.fileHandleForWriting writeData:[input ?: @"" dataUsingEncoding:NSUTF8StringEncoding] error:nil];
+    [in.fileHandleForWriting closeFile];
     NSData *d = [out.fileHandleForReading readDataToEndOfFile];
     [t waitUntilExit];
-    NSString *k = [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (t.terminationStatus != 0 || k.length == 0) return false;
-    keys[str(p, n)] = k;
-    return true;
+    return t.terminationStatus == 0 ? d : nil;
 }
-static NSMutableURLRequest *request(NSString *url, NSString *key) {
+static NSString *stored_key(NSString *service) {
+    NSData *d = security(@[ @"find-generic-password", @"-s", KEYCHAIN, @"-a", service, @"-w" ], nil);
+    NSString *k = d ? [[[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] : nil;
+    return k.length ? k : nil;
+}
+void mac_key(const uint8_t *p, size_t n, const uint8_t *u, size_t un) {
+    bases[str(p, n)] = str(u, un);
+    keys[str(p, n)] = stored_key(str(p, n));
+}
+bool key_known(NSString *service) { return keys[service] != nil; }
+bool mac_has_key(const uint8_t *p, size_t n) { return key_known(str(p, n)); }
+static NSMutableURLRequest *request_with(NSString *url, NSString *secret) {
     NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
-    [r setValue:[@"Bearer " stringByAppendingString:keys[key] ?: @""] forHTTPHeaderField:@"Authorization"];
+    [r setValue:[@"Bearer " stringByAppendingString:secret ?: @""] forHTTPHeaderField:@"Authorization"];
     [r setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [r setValue:@"aius/0.1" forHTTPHeaderField:@"User-Agent"];
     return r;
 }
+static NSMutableURLRequest *request(NSString *url, NSString *service) { return request_with(url, keys[service]); }
 // Opens the connection while the user speaks, so the real request skips the TLS handshake.
 void mac_warm(const uint8_t *u, size_t un, const uint8_t *k, size_t kn) {
     [[web dataTaskWithRequest:request([str(u, un) stringByAppendingString:@"/models"], str(k, kn))
@@ -272,6 +289,29 @@ void mac_post(uint64_t ident, const uint8_t *u, size_t un, const uint8_t *k, siz
         post(EV_HTTP, ident);
     }] resume];
 }
+void key_save(NSString *service, NSString *key, void (^done)(NSString *)) {
+    // The key goes on a command line read by `security`, so it may hold nothing that ends a word there.
+    if ([key rangeOfString:@"^[A-Za-z0-9._-]{8,512}$" options:NSRegularExpressionSearch].location == NSNotFound) { done(@"Cette clé n’a pas la bonne forme"); return; }
+    [[web dataTaskWithRequest:request_with([bases[service] stringByAppendingString:@"/models"], key) completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSInteger status = ((NSHTTPURLResponse *)r).statusCode;
+        NSString *why = e ? @"Pas de réponse du service, réessaie" : status == 401 || status == 403 ? @"Le service refuse cette clé" : status != 200 ? [NSString stringWithFormat:@"Le service répond %ld", (long)status] : nil;
+        if (!why) {
+            // Through standard input: arguments can be read by every program on the Mac.
+            security(@[ @"-i" ], [NSString stringWithFormat:@"add-generic-password -U -s %@ -a %@ -w %@\n", KEYCHAIN, service, key]);
+            if (![stored_key(service) isEqual:key]) why = @"Le trousseau n’a pas gardé la clé";
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!why) keys[service] = key;
+            done(why);
+        });
+    }] resume];
+}
+
+static NSString *const CLEANUP = @"nettoyage";
+bool cleanup_on(void) { return [NSUserDefaults.standardUserDefaults objectForKey:CLEANUP] ? [NSUserDefaults.standardUserDefaults boolForKey:CLEANUP] : true; }
+void cleanup_set(bool on) { [NSUserDefaults.standardUserDefaults setBool:on forKey:CLEANUP]; }
+bool mac_cleanup(void) { return cleanup_on(); }
+
 int32_t mac_status(uint64_t ident) {
     @synchronized(texts) { int32_t s = statuses[@(ident)].intValue; [statuses removeObjectForKey:@(ident)]; return s; }
 }
@@ -314,47 +354,18 @@ void mac_paste(const uint8_t *p, size_t n) {
     });
 }
 
-// ---- hotkey: control and option held together, watched without ever swallowing a key ----
-static bool held, hotkey_ready;
-// Another key or modifier joined in: this is some other shortcut, until every modifier is up.
-static bool foreign;
-static NSTimeInterval held_since;
-
-// A release carries how long the keys were down, timed by the keyboard and not by a busy main thread.
-static void on_key(NSEvent *e) {
-    if (e.type == NSEventTypeKeyDown) {
-        if (e.keyCode == 53) post(EV_CANCEL, 0);
-        else if (held) { held = false; foreign = true; post(EV_CANCEL, 1); }
-        return;
-    }
-    const NSEventModifierFlags pair = NSEventModifierFlagControl | NSEventModifierFlagOption;
-    NSEventModifierFlags f = e.modifierFlags & (pair | NSEventModifierFlagCommand | NSEventModifierFlagShift);
-    if (f == 0) foreign = false;
-    if (f & ~pair) foreign = true;
-    uint64_t ms = (uint64_t)((e.timestamp - held_since) * 1000);
-    if (f == pair && !held && !foreign) { held = true; held_since = e.timestamp; post(EV_PRESS, 0); }
-    else if (f != pair && held) { held = false; foreign && ms < 300 ? post(EV_CANCEL, 1) : post(EV_RELEASE, ms); } // 300 is TAP_MS in main.blood
-}
-// The system delivers keys only once Accessibility is granted, so this is retried until it is.
-static void hotkey_try(void) {
-    if (hotkey_ready || !AXIsProcessTrusted()) return;
-    hotkey_ready = true;
-    NSEventMask m = NSEventMaskFlagsChanged | NSEventMaskKeyDown;
-    [NSEvent addGlobalMonitorForEventsMatchingMask:m handler:^(NSEvent *e) { on_key(e); }];
-    [NSEvent addLocalMonitorForEventsMatchingMask:m handler:^NSEvent *(NSEvent *e) { on_key(e); return e; }]; // in the dictionary window
-    mac_log((const uint8_t *)"hotkey ready", 12);
-}
-
-@interface Menu : NSObject
+// ---- the menu bar ----
+@interface Menu : NSObject <NSMenuDelegate, NSApplicationDelegate>
 @end
 @implementation Menu
 - (void)quit { post(EV_QUIT, 0); }
-- (void)dictionary { dictionary_open(); }
-- (void)wave:(NSMenuItem *)i { overlay_set_dots(i.tag == 1); }
-- (BOOL)validateMenuItem:(NSMenuItem *)i {
-    if (i.action == @selector(wave:)) i.state = (i.tag == 1) == overlay_dots() ? NSControlStateValueOn : NSControlStateValueOff;
-    return YES;
+- (void)page:(NSMenuItem *)i { settings_open(i.tag); }
+- (void)menuNeedsUpdate:(NSMenu *)m {
+    NSString *keys = [shortcut_caps() componentsJoinedByString:@" "];
+    m.itemArray[0].title = shortcut_hold() ? [NSString stringWithFormat:@"Maintiens %@ et parle", keys] : [NSString stringWithFormat:shortcut_taps() == 2 ? @"Appuie deux fois sur %@ et parle" : @"Appuie sur %@ et parle", keys];
 }
+// Opening the app again while it runs.
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)a hasVisibleWindows:(BOOL)v { settings_open(PAGE_GENERAL); return NO; }
 @end
 static Menu *menu_target;
 static NSStatusItem *item;
@@ -364,6 +375,7 @@ void mac_init(bool ui) {
     texts = [NSMutableDictionary new];
     statuses = [NSMutableDictionary new];
     keys = [NSMutableDictionary new];
+    bases = [NSMutableDictionary new];
     samples = calloc((size_t)MAX_RATE * MAX_SECONDS, sizeof(float)); // pages are only used once written
     stt_queue = dispatch_queue_create("aius.stt", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
     NSURLSessionConfiguration *c = NSURLSessionConfiguration.ephemeralSessionConfiguration;
@@ -374,7 +386,7 @@ void mac_init(bool ui) {
     [NSApp finishLaunching];
     if (!ui) return;
     overlay_make();
-    // Without this menu, copy and paste do nothing in the dictionary window.
+    // Without this menu, copy and paste do nothing in the settings window.
     NSMenu *bar = [NSMenu new], *edit = [[NSMenu alloc] initWithTitle:@"Édition"];
     [edit addItemWithTitle:@"Annuler" action:@selector(undo:) keyEquivalent:@"z"];
     [edit addItemWithTitle:@"Couper" action:@selector(cut:) keyEquivalent:@"x"];
@@ -385,18 +397,19 @@ void mac_init(bool ui) {
     [bar addItemWithTitle:@"Édition" action:nil keyEquivalent:@""].submenu = edit;
     NSApp.mainMenu = bar;
     menu_target = [Menu new];
+    NSApp.delegate = menu_target;
     item = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
     item.button.image = [NSImage imageWithSystemSymbolName:@"waveform" accessibilityDescription:@"Aius"];
     NSMenu *m = [NSMenu new];
-    [m addItemWithTitle:@"Aius : maintiens ⌃⌥ et parle" action:nil keyEquivalent:@""];
-    [m addItemWithTitle:@"Dictionnaire…" action:@selector(dictionary) keyEquivalent:@""].target = menu_target;
-    NSMenu *waves = [NSMenu new];
-    for (NSString *name in @[ @"Soie", @"Points" ]) {
-        NSMenuItem *w = [waves addItemWithTitle:name action:@selector(wave:) keyEquivalent:@""];
-        w.target = menu_target;
-        w.tag = waves.numberOfItems - 1;
+    m.delegate = menu_target;
+    [m addItemWithTitle:@"Aius" action:nil keyEquivalent:@""];
+    [m addItem:NSMenuItem.separatorItem];
+    NSArray *pages = @[ @"Réglages…", @"Dictionnaire…", @"Historique…" ];
+    for (NSInteger i = PAGE_GENERAL; i <= PAGE_HISTORY; i++) {
+        NSMenuItem *p = [m addItemWithTitle:pages[(NSUInteger)i] action:@selector(page:) keyEquivalent:@""];
+        p.target = menu_target;
+        p.tag = i;
     }
-    [m addItemWithTitle:@"Vague" action:nil keyEquivalent:@""].submenu = waves;
     [m addItem:NSMenuItem.separatorItem];
     [m addItemWithTitle:@"Quitter" action:@selector(quit) keyEquivalent:@""].target = menu_target;
     item.menu = m;
@@ -407,7 +420,7 @@ void mac_init(bool ui) {
 // Waits up to `ms` for the next event while the interface keeps running.
 uint32_t mac_next(uint32_t ms, uint64_t *ident, bool ui) {
     @autoreleasepool {
-        if (ui) hotkey_try();
+        if (ui) shortcut_try();
         NSDate *until = [NSDate dateWithTimeIntervalSinceNow:ms / 1000.0];
         for (;;) {
             @synchronized(queue) {
