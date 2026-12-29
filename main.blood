@@ -422,7 +422,7 @@ fn App.on(mut a: App, kind: u32, ident: u64) needs { Mac } {
         // 0 is Escape. 1 is another shortcut, which must not discard a dictation that already ended.
         Mac.log("cancelled")
         a.idle(HIDDEN)
-    } else if kind == CANCEL && a.finishing() && a.queued == .Held {
+    } else if kind == CANCEL && a.finishing() {
         a.queued = .None
     } else if kind == FINISH && a.state == .Listening {
         a.finish()

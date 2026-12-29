@@ -56,6 +56,7 @@ t 1 1 1 "0:1:0 100:2:100 1000:1:0 1040:2:40 1060:1:0 1100:2:40 2440:1:0 2520:2:8
 t 1 1 1 "0:1:0 1000:2:1000 1350:1:0 2440:2:1090" "hold started during cleaning finishes on release" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) stop done"
 t 1 1 1 "0:1:0 1000:2:1000 1260:1:0 1320:2:60 1360:1:0 1400:2:40" "second tap during cleaning cancels queued hands-free" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) stop done"
 t 1 1 1 "0:1:0 1000:2:1000 1300:1:0 1340:3:1" "foreign shortcut during cleaning clears queued press" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) stop done"
+t 1 2 1 "0:1:0 1000:2:1000 1200:1:0 1260:2:60 1320:1:0 1360:3:1" "foreign shortcut on second tap during cleaning clears queued double tap" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) stop done"
 t 1 1 1 "0:1:0 1000:2:1000 1260:1:0 1320:2:60 1360:3:0" "escape during cleaning cancels both current and queued" "mic LISTEN CLEAN stt(1140 ms) ask stop hide"
 t 1 0 1 "0:1:0 1000:2:1000 1260:1:0 1320:2:60" "tap during cleaning in hold-only mode is dropped" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) stop done"
 t 0 2 1 "0:1:0 100:2:100 300:1:0 400:2:100 1000:1:0 1060:2:60 1200:1:0 1260:2:60 1320:1:0 1380:2:60 2440:1:0" "double tap during cleaning in two-tap-only mode chains" "mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) mic LISTEN CLEAN stt(1140 ms) ask paste(Brut dit.) stop done"
