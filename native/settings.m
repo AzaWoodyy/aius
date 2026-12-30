@@ -1273,6 +1273,7 @@ void settings_refresh(void) {
     NSTimer *poll;
     NSTextView *sandbox;
     NSTextField *placeholder, *model_help;
+    BOOL shown_busy; // the model row offers to cancel
 }
 
 - (void)stop_poll {
@@ -1299,8 +1300,12 @@ static Welcome *welcome;
 
 - (void)grant_ax { request_ax_permission(); }
 
+- (NSString *)model_missing {
+    return model_download_status() ?: [NSString stringWithFormat:model_file_bytes() > 0 ? @"Fichier illisible · à télécharger de nouveau (%d Mo)" : @"%d Mo, à télécharger une seule fois", MODEL_MB];
+}
+
 - (void)download {
-    model_downloading() ? model_download_cancel() : model_download_start();
+    shown_busy ? model_download_cancel() : model_download_start(); // what the button said
     [self rebuild];
 }
 
@@ -1392,11 +1397,11 @@ static Welcome *welcome;
         mod_r = status_pill(@"Chargement…", rgb(0x8aa4c4));
         mod_help = @"Préparation du moteur vocal local…";
     } else {
-        BOOL busy = model_downloading();
+        BOOL busy = shown_busy = model_downloading();
         Knob *b = [Knob knob:busy ? @"Annuler" : @"Télécharger" look:busy ? LOOK_PUSH : LOOK_CHROME target:self action:@selector(download)];
         b.frameSize = b.intrinsicContentSize;
         mod_r = b;
-        mod_help = model_download_status() ?: [NSString stringWithFormat:model_file_bytes() > 0 ? @"Fichier illisible · à télécharger de nouveau (%d Mo)" : @"%d Mo, à télécharger une seule fois", MODEL_MB];
+        mod_help = [self model_missing];
     }
     model_help = [self add_prereq_row:c at:116 height:58 icon:@"waveform" title:@"Modèle vocal local" help:mod_help right:mod_r];
 
@@ -1493,7 +1498,6 @@ static Welcome *welcome;
     __block BOOL prev_mod = model_is_ready();
     __block BOOL prev_loading = model_is_loading();
     __block uint64_t prev_bytes = model_file_bytes();
-    __block BOOL prev_busy = model_downloading();
     poll = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
         Welcome *w = me;
         if (!w || !w->window.visible) { [t invalidate]; return; }
@@ -1503,10 +1507,10 @@ static Welcome *welcome;
         BOOL d = model_is_ready();
         BOOL l = model_is_loading();
         uint64_t b = model_file_bytes();
-        BOOL busy = model_downloading();
-        if (busy && prev_busy) w->model_help.stringValue = model_download_status(); // no rebuild, so a click on Annuler is not lost
-        if (busy != prev_busy || m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading || (!d && b != prev_bytes)) {
-            prev_mic = m; prev_ax = a; prev_mod = d; prev_loading = l; prev_bytes = b; prev_busy = busy;
+        BOOL row = !d && !l; // the row shows the download
+        if (row) w->model_help.stringValue = [w model_missing]; // no rebuild, so a click on Annuler is not lost
+        if ((row && w->shown_busy != model_downloading()) || m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading || (!d && b != prev_bytes)) {
+            prev_mic = m; prev_ax = a; prev_mod = d; prev_loading = l; prev_bytes = b;
             status_refresh();
             [w rebuild];
         }

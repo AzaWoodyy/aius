@@ -6,6 +6,7 @@ DATA = bytes(i * 7 % 251 for i in range(3_000_000))
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    moves = 0
 
     def log_message(self, *args):
         pass
@@ -13,6 +14,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/missing":
             self.send_error(404)
+            return
+        if self.path == "/moved":  # like huggingface.co: the file is on another address, which can die
+            Handler.moves += 1
+            self.send_response(302)
+            self.send_header("Location", "/cut" if Handler.moves == 1 else "/good")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path == "/cut" and Handler.moves and self.headers.get("Range"):
+            self.close_connection = True
             return
         data = DATA[:-1] + b"x" if self.path == "/altered" else DATA
         start = re.match(r"bytes=(\d+)-", self.headers.get("Range", ""))
@@ -31,6 +42,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
                 time.sleep(0.3)
                 self.close_connection = True
+            elif self.path == "/stall":
+                time.sleep(2)
             elif self.path == "/slow":
                 for i in range(30):
                     self.wfile.write(data[i * 100_000 : (i + 1) * 100_000])

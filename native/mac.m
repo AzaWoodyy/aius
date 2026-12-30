@@ -1223,6 +1223,7 @@ static void load_model_async(NSString *path, NSDictionary *meta, bool initial) {
             model_seen_flag = true;
             model_reloading_flag = false;
             model_failed_meta = loaded ? nil : meta;
+            if (loaded) model_download_cancel(); // the file came another way
             status_refresh();
             settings_refresh();
             if (initial && ui_running) welcome_open_if_needed();

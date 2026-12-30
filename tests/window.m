@@ -198,8 +198,9 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
   [btn(@"Télécharger") performClick:nil];ck("welcome downloads the model and shows progress",dl&&says(@"12 Mo sur 527")&&btn(@"Annuler"));shot("bienvenue-telecharge");
   dl_said=@"40 Mo sur 527";run(1.3);ck("progress moves",says(@"40 Mo sur 527"));
   [btn(@"Annuler") performClick:nil];ck("the download can be cancelled",!dl&&btn(@"Télécharger"));
-  dl_said=@"Pas de connexion · réessaie";[(id)welcome rebuild];ck("a failure is shown with the button",says(@"Pas de connexion")&&btn(@"Télécharger"));
-  dl_said=nil;mod_ok=true;mod_bytes=503000000ULL;[(id)welcome rebuild];W=was;}
+  run(1.3);[btn(@"Télécharger") performClick:nil];dl=false;dl_said=@"Pas de connexion · réessaie";run(1.3);ck("a failure within a second is shown with the button",says(@"Pas de connexion")&&btn(@"Télécharger"));
+  dl=true;dl_said=@"12 Mo sur 527";run(1.3);mod_ok=true;mod_bytes=503000000ULL;run(2.3);ck("progress never covers a model that is ready",says(@"prêt sur ce Mac")&&!says(@"Mo sur"));
+  dl=false;dl_said=nil;run(1.3);W=was;}
  // S15: settings_refresh updates missing model status even during shortcut recording without cancelling it.
  {Knob*ch2=btn(@"Changer le raccourci");[ch2 performClick:nil];
   mod_ok=false;mod_bytes=128;settings_refresh();
