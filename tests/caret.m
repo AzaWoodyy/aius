@@ -2,7 +2,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
-static _Atomic bool password; static _Atomic int slow_ms, role_ms, asked, front = 1;
+static _Atomic bool password, asleep; static _Atomic int slow_ms, role_ms, asked, front = 1;
 @interface FakeApp : NSObject @end
 @implementation FakeApp
 - (pid_t)processIdentifier { return front; }
@@ -13,7 +13,13 @@ static _Atomic bool password; static _Atomic int slow_ms, role_ms, asked, front 
 - (FakeApp *)frontmostApplication { return [FakeApp new]; }
 @end
 static FakeSpace *space(void) { return [FakeSpace new]; }
-static AXError one(AXUIElementRef e, CFStringRef a, CFTypeRef *o) { *o = CFRetain(e); return kAXErrorSuccess; }
+// Like Chromium: no focused element until something reads the role of the app.
+static AXError one(AXUIElementRef e, CFStringRef a, CFTypeRef *o) {
+    if (CFEqual(a, kAXRoleAttribute)) { asleep = false; *o = CFRetain(kAXApplicationRole); return kAXErrorSuccess; }
+    if (asleep) return kAXErrorNoValue;
+    *o = CFRetain(e);
+    return kAXErrorSuccess;
+}
 static AXError many(AXUIElementRef e, CFArrayRef a, AXCopyMultipleAttributeOptions x, CFArrayRef *o) {
     bool was = password; asked++;
     usleep(role_ms * 1000);
@@ -70,6 +76,9 @@ int main(void) {
     front = 1; password = true;
     probe_begun(7); password = false; front = 0; mac_caret_probe(7, true);
     ck("and when no app is in front", mac_caret_secure(7));
+    front = 1; role_ms = 0; asleep = true;
+    mac_caret_probe(9, false); mac_caret_settle(9); mac_caret_probe(9, true); mac_caret_settle(9);
+    ck("an app whose accessibility sleeps is woken, and its text is read", mac_caret_before(9, b, 64) == 7);
     front = getpid();
     mac_caret_probe(8, true);
     ck("a window of Aius is not secure", !mac_caret_secure(8) && !caret_last_secure());

@@ -1,5 +1,5 @@
 // Asynchronous, bounded macOS Accessibility caret-context probe for zero-overhead local seam stitching.
-// Runs once off the main thread when dictation finishes, in parallel with STT and cleanup.
+// Runs off the main thread: at the press, at each pause, and when dictation finishes, in parallel with STT and cleanup.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
@@ -150,6 +150,16 @@ static void run_caret_probe(uint64_t session, uint64_t probe, bool text, pid_t f
     bool stale = (caret_cache.probe != probe);
     os_unfair_lock_unlock(&caret_lock);
     if (stale || front_pid <= 0 || front_pid == getpid()) return;
+
+    // Chromium and Electron show no focused field until something reads the role of the app.
+    // The press and the pauses do it, so the last probe answers without one more round trip.
+    if (!text) {
+        AXUIElementRef app = AXUIElementCreateApplication(front_pid);
+        AXUIElementSetMessagingTimeout(app, CARET_AX_TIMEOUT);
+        CFTypeRef role = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXRoleAttribute, &role) == kAXErrorSuccess && role) CFRelease(role);
+        CFRelease(app);
+    }
 
     AXUIElementRef sys = AXUIElementCreateSystemWide();
     static dispatch_once_t ax_timeout_once;
@@ -302,7 +312,7 @@ static void run_caret_probe(uint64_t session, uint64_t probe, bool text, pid_t f
     os_unfair_lock_unlock(&caret_lock);
 }
 
-/// `text`: also read what stands around the caret. A pause only needs to know whether the field is a password.
+/// `text`: also read what stands around the caret. The press wakes the app, and like a pause it only checks whether the field is a password.
 void mac_caret_probe(uint64_t session, bool text) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t pid = front.processIdentifier;
