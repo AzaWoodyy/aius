@@ -152,11 +152,14 @@ static void run_caret_probe(uint64_t session, uint64_t probe, bool text, pid_t f
     if (stale || front_pid <= 0 || front_pid == getpid()) return;
 
     // Chromium and Electron show no focused field until something reads the role of the app.
-    AXUIElementRef app = AXUIElementCreateApplication(front_pid);
-    AXUIElementSetMessagingTimeout(app, CARET_AX_TIMEOUT);
-    CFTypeRef role = NULL;
-    if (AXUIElementCopyAttributeValue(app, kAXRoleAttribute, &role) == kAXErrorSuccess && role) CFRelease(role);
-    CFRelease(app);
+    // The press and the pauses do it, so the last probe answers without one more round trip.
+    if (!text) {
+        AXUIElementRef app = AXUIElementCreateApplication(front_pid);
+        AXUIElementSetMessagingTimeout(app, CARET_AX_TIMEOUT);
+        CFTypeRef role = NULL;
+        if (AXUIElementCopyAttributeValue(app, kAXRoleAttribute, &role) == kAXErrorSuccess && role) CFRelease(role);
+        CFRelease(app);
+    }
 
     AXUIElementRef sys = AXUIElementCreateSystemWide();
     static dispatch_once_t ax_timeout_once;
@@ -309,7 +312,7 @@ static void run_caret_probe(uint64_t session, uint64_t probe, bool text, pid_t f
     os_unfair_lock_unlock(&caret_lock);
 }
 
-/// `text`: also read what stands around the caret. The press only wakes the app, and a pause only needs to know whether the field is a password.
+/// `text`: also read what stands around the caret. The press wakes the app, and like a pause it only checks whether the field is a password.
 void mac_caret_probe(uint64_t session, bool text) {
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     pid_t pid = front.processIdentifier;
