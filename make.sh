@@ -6,6 +6,11 @@ PATH="$HOME/.blood/bin:$PATH"
 app=build/Aius.app
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 blood build -o "$app/Contents/MacOS/aius"
+# A released app must not name this Mac's folders. Build vendor/lib with scripts/build-vendor.sh.
+if grep -qaE '/Users/|-Users-|/var/folders/' "$app/Contents/MacOS/aius"; then
+    echo "error: the app contains paths of this Mac: run scripts/build-vendor.sh, then try again" >&2
+    exit 1
+fi
 cp Info.plist "$app/Contents/Info.plist"
 cp icon/Aius.icns "$app/Contents/Resources/"
 keychain="$PWD/.signing/t.keychain-db"
