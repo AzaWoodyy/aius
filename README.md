@@ -16,21 +16,19 @@ Hold ⌃⌥, speak, release: your words are pasted right at the caret in the app
 
 You need an **Apple Silicon Mac** with **macOS 15 or later**, and about 600 MB of free space.
 
-**1. Install the app and its speech model.** Paste this in Terminal. The model is a 528 MB download, so it can take a few minutes:
+**1. Install the app.** Paste this in Terminal:
 
 ```sh
 curl -fL https://github.com/AzaWoodyy/aius/releases/latest/download/Aius.zip -o /tmp/Aius.zip &&
 ditto -xk /tmp/Aius.zip /Applications &&
-mkdir -p -m 700 ~/Library/Application\ Support/Aius &&
-curl -fL https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf -o /tmp/aius-model.gguf &&
-mv /tmp/aius-model.gguf ~/Library/Application\ Support/Aius/model.gguf &&
 open /Applications/Aius.app
 ```
 
-**2. Give the two permissions.** The Welcome window opens by itself. Click **Autoriser** next to each one:
+**2. Click the three buttons.** The Welcome window opens by itself:
 
-- **Micro** (Microphone), to hear you.
-- **Accessibilité** (Accessibility), for the shortcut and to paste the text. macOS opens System Settings: turn **Aius** on there.
+- **Micro** (Microphone) → **Autoriser**, to hear you.
+- **Accessibilité** (Accessibility) → **Autoriser**, for the shortcut and to paste the text. macOS opens System Settings: turn **Aius** on there.
+- **Modèle vocal local** (speech model) → **Télécharger**. It is a 528 MB download, done once.
 
 When the three rows show **Autorisé**, **Autorisé** and **Prêt**, you are done.
 
@@ -45,7 +43,7 @@ Aius has no Dock icon: it lives in the menu bar, where you find **Réglages** (s
 | What you see | What to do |
 |---|---|
 | macOS refuses to open the app | You downloaded it with a browser. Allow it in System Settings → Privacy & Security, or use the command above. The app is signed ad hoc and not notarized by Apple. |
-| The model row does not say **Prêt** | The file must be named `model.gguf`, in `~/Library/Application Support/Aius/`. Aius loads it by itself once it is there. |
+| The model download fails | Click **Télécharger** again: it goes on from where it stopped when it can. You can also save [this file](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf) as `~/Library/Application Support/Aius/model.gguf`. Aius loads it by itself. |
 | Text is copied but not pasted | Turn Aius on in System Settings → Privacy & Security → Accessibility. After an update, run the two `tccutil` commands below first. |
 
 ### Update
@@ -99,6 +97,7 @@ Aius has **zero telemetry** and never sends audio off your Mac.
 
 - **Local speech:** microphone capture, resampling, VAD, and transcription all stay on-device. Audio chunks are `mmap`-allocated on demand and returned to macOS via `madvise(MADV_FREE_REUSABLE)` 3 s after dictation ends.
 - **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). With an invited Aius key, the same text goes through `aius.enzoneault.dev`, which forwards it to Cerebras and never stores or logs it. To answer sooner, Aius sends the text at each pause in your speech, before you stop: a dictation you then cancel with Escape may already have been sent. While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot (for the Aius relay, a `GET /models` with the key, over HTTP/2). Turn cleanup off in the menu bar or settings for 100% offline interactive dictation (note: the CLI WAV replay mode uses any saved Keychain provider key regardless of the menu toggle).
+- **Model download:** Aius contacts `huggingface.co` only when you click **Télécharger**, and checks the SHA-256 of the file before using it.
 - **Password fields excluded:** when macOS Secure Input is active or the focused control is a password field, Aius skips both cloud cleanup and local history.
 - **Local history & logs:** dictations are stored in plaintext in `~/Library/Application Support/Aius/history.jsonl` (`0600` inside a `0700` folder) until you clear or delete them in **Historique**. Timing logs go to `~/Library/Logs/Aius/aius.log` (`0600`) and never contain dictated text.
 - **API keys:** keys are stored in the macOS login Keychain under service `dictation-relay` via `/usr/bin/security`. This avoids password prompts after local rebuilds; the trade-off is that another process running under your user account can also query `/usr/bin/security` for that item without prompting.
@@ -120,13 +119,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 ./scripts/build-vendor.sh
 ```
 
-3. **Download the speech model** (`Q8_0`, ~528 MB) from [handy-computer/cohere-transcribe-2.0-nano-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) and save it as:
-
-```sh
-~/Library/Application Support/Aius/model.gguf
-```
-
-4. **Build `build/Aius.app`:**
+3. **Build `build/Aius.app`:**
 
 ```sh
 ./make.sh
@@ -146,7 +139,7 @@ By default `./make.sh` signs ad hoc (`codesign --sign -`). Because macOS ties Ac
 blood check                # typecheck Blood sources
 blood test                 # 31 unit tests (clean, cut, fit, names, press, race)
 ./tests/states.sh          # 52 state-machine & shortcut scenarios (no vendor/lib needed)
-./tests/window.sh          # AppKit UI, overlay, caret & shortcut tests (ASan + UBSan)
+./tests/window.sh          # AppKit UI, overlay, caret, shortcut & model download tests (ASan + UBSan)
 ```
 
 Replay any recording at speaking speed through the pipeline and print JSON timings (uses cloud cleanup whenever a provider key is saved in Keychain):
@@ -168,6 +161,7 @@ build/Aius.app/Contents/MacOS/aius path/to/recording.wav
 | `fit.blood` | Caret-seam spacing, capitalization, and terminal/code normalization |
 | `native/mac.m` | Direct HAL capture, SPSC ring, 16 kHz vDSP/AudioConverter resampler, adaptive VAD, chunked `madvise` store, `transcribe.cpp` Metal worker, HTTP/3 client, clipboard & paste |
 | `native/caret.m` | Asynchronous Accessibility caret-context probe and secure-field detection |
+| `native/model.m` | Speech model download, with resume and SHA-256 check |
 | `native/shortcut.m` | Global hotkey monitor with permission/sleep recovery |
 | `native/overlay.m`, `native/scope.c` | 60 Hz ping-pong `IOSurface` pill (*Silk* & *Dots* waves) |
 | `native/settings.m`, `native/controls.m` | Menu bar settings, dictionary, history, cleanup, and Welcome windows |
@@ -180,4 +174,4 @@ build/Aius.app/Contents/MacOS/aius path/to/recording.wav
 Third-party notices:
 - Wave motion (`native/scope.c`) ported from [Hex](https://github.com/anomalyco/hex) (MIT, [vendor/LICENSE-hex](vendor/LICENSE-hex)).
 - Local inference uses [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) (MIT, [vendor/LICENSE-transcribe.cpp](vendor/LICENSE-transcribe.cpp)) and [ggml](https://github.com/ggml-org/ggml) (MIT, [vendor/LICENSE-ggml](vendor/LICENSE-ggml)).
-- Default speech model: [Cohere Transcribe 2.0 Nano](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) (Apache-2.0, downloaded separately by the user).
+- Default speech model: [Cohere Transcribe 2.0 Nano](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) (Apache-2.0, downloaded from the Welcome window).

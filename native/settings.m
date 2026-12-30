@@ -714,11 +714,15 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
         missing_title.stringValue = @"Chargement du modèle vocal…";
         missing_what.stringValue = @"Prêt dans un instant";
         missing_btn.hidden = YES;
+    } else if (model_downloading()) {
+        missing_title.stringValue = @"Téléchargement du modèle vocal";
+        missing_what.stringValue = model_download_status();
+        missing_btn.title = @"Annuler";
+        missing_btn.hidden = NO;
     } else {
-        BOOL bad_file = model_file_bytes() > 0;
-        missing_title.stringValue = bad_file ? @"Modèle vocal illisible" : @"Modèle vocal absent";
-        missing_what.stringValue = bad_file ? @"Remplace model.gguf dans Application Support/Aius" : @"Place model.gguf dans Application Support/Aius";
-        missing_btn.title = @"Ouvrir le dossier";
+        missing_title.stringValue = model_file_bytes() > 0 ? @"Modèle vocal illisible" : @"Modèle vocal absent";
+        missing_what.stringValue = model_download_status() ?: [NSString stringWithFormat:@"%d Mo, à télécharger une seule fois", MODEL_MB];
+        missing_btn.title = @"Télécharger";
         missing_btn.hidden = NO;
     }
     missing_btn.frameSize = missing_btn.intrinsicContentSize;
@@ -829,10 +833,10 @@ static NSAttributedString *dot_status_line(NSColor *dot, NSString *body, NSColor
     } else if ([AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio] != AVAuthorizationStatusAuthorized) {
         __weak Settings *me = self;
         request_mic_permission(^{ [me refresh]; });
+    } else if (model_downloading()) {
+        model_download_cancel();
     } else {
-        NSString *dir = data_path(@"");
-        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:nil];
-        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir]];
+        model_download_start();
     }
 }
 
@@ -1268,7 +1272,8 @@ void settings_refresh(void) {
     Pane *body;
     NSTimer *poll;
     NSTextView *sandbox;
-    NSTextField *placeholder;
+    NSTextField *placeholder, *model_help;
+    BOOL shown_busy; // the model row offers to cancel
 }
 
 - (void)stop_poll {
@@ -1295,10 +1300,13 @@ static Welcome *welcome;
 
 - (void)grant_ax { request_ax_permission(); }
 
-- (void)open_model_dir {
-    NSString *dir = data_path(@"");
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions : @0700} error:nil];
-    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir]];
+- (NSString *)model_missing {
+    return model_download_status() ?: [NSString stringWithFormat:model_file_bytes() > 0 ? @"Fichier illisible · à télécharger de nouveau (%d Mo)" : @"%d Mo, à télécharger une seule fois", MODEL_MB];
+}
+
+- (void)download {
+    shown_busy ? model_download_cancel() : model_download_start(); // what the button said
+    [self rebuild];
 }
 
 - (void)open_settings {
@@ -1307,7 +1315,7 @@ static Welcome *welcome;
     settings_open(PAGE_GENERAL);
 }
 
-- (void)add_prereq_row:(Card *)c at:(CGFloat)y height:(CGFloat)h icon:(NSString *)sym title:(NSString *)title help:(NSString *)help right:(NSView *)right {
+- (NSTextField *)add_prereq_row:(Card *)c at:(CGFloat)y height:(CGFloat)h icon:(NSString *)sym title:(NSString *)title help:(NSString *)help right:(NSView *)right {
     NSView *b = icon_badge(sym, 34, 15);
     b.frameOrigin = NSMakePoint(14, y + round((h - 34) / 2));
     [c addSubview:b];
@@ -1318,6 +1326,7 @@ static Welcome *welcome;
     u.frame = NSMakeRect(60, y + h / 2 + 1, room, 16);
     right.frameOrigin = NSMakePoint(INNER - 16 - right.frame.size.width, y + round((h - right.frame.size.height) / 2));
     for (NSView *v in @[ t, u, right ]) [c addSubview:v];
+    return u;
 }
 
 - (void)rebuild {
@@ -1388,13 +1397,13 @@ static Welcome *welcome;
         mod_r = status_pill(@"Chargement…", rgb(0x8aa4c4));
         mod_help = @"Préparation du moteur vocal local…";
     } else {
-        Knob *b = [Knob knob:@"Ouvrir le dossier" look:LOOK_PUSH target:self action:@selector(open_model_dir)];
+        BOOL busy = shown_busy = model_downloading();
+        Knob *b = [Knob knob:busy ? @"Annuler" : @"Télécharger" look:busy ? LOOK_PUSH : LOOK_CHROME target:self action:@selector(download)];
         b.frameSize = b.intrinsicContentSize;
         mod_r = b;
-        mod_help = model_file_bytes() > 0 ? @"Modèle illisible · remplace model.gguf dans Application Support/Aius"
-                                          : @"Place model.gguf dans Application Support/Aius (chargement auto)";
+        mod_help = [self model_missing];
     }
-    [self add_prereq_row:c at:116 height:58 icon:@"waveform" title:@"Modèle vocal local" help:mod_help right:mod_r];
+    model_help = [self add_prereq_row:c at:116 height:58 icon:@"waveform" title:@"Modèle vocal local" help:mod_help right:mod_r];
 
     // Live dictation sandbox inside a clipped scroll view so multi-line text never overlaps the hint.
     NSTextField *st = text(@"Teste ta voix ici", 13, NSFontWeightSemibold, rgb(0xc6ccd5));
@@ -1498,7 +1507,9 @@ static Welcome *welcome;
         BOOL d = model_is_ready();
         BOOL l = model_is_loading();
         uint64_t b = model_file_bytes();
-        if (m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading || (!d && b != prev_bytes)) {
+        BOOL row = !d && !l; // the row shows the download
+        if (row) w->model_help.stringValue = [w model_missing]; // no rebuild, so a click on Annuler is not lost
+        if ((row && w->shown_busy != model_downloading()) || m != prev_mic || a != prev_ax || d != prev_mod || l != prev_loading || (!d && b != prev_bytes)) {
             prev_mic = m; prev_ax = a; prev_mod = d; prev_loading = l; prev_bytes = b;
             status_refresh();
             [w rebuild];
