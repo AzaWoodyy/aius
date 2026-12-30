@@ -307,6 +307,7 @@ fn App.start(mut a: App) needs { Mac } {
         Mac.active(true)
         for p in a.providers { Mac.prewarm(p.url) }
         Mac.stt_wake()
+        Mac.caret_probe(a.session, false) // a browser needs a moment before it can tell where the caret is
         Mac.audio_hold()
         if !Mac.audio_start() {
             Mac.log("microphone unavailable")
