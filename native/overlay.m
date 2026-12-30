@@ -302,7 +302,7 @@ static void leave(double seconds, double delay, uint64_t mine, const uint64_t *t
                                 display.paused = YES;
                                 canvas.contents = nil;
                                 release_surfaces();
-                                [pill orderOut:nil];
+                                // Not ordered out: macOS would drop it from every full screen space when one closes, for good.
                             }];
     });
 }
@@ -405,7 +405,7 @@ void mac_overlay(uint32_t next) {
         scope_restart();
         last = CACurrentMediaTime();
     }
-    if (next != CLEANING || !pill.visible) {
+    if (next != CLEANING || pill.alphaValue == 0) {
         NSRect s = active_screen().visibleFrame;
         [pill setFrameOrigin:NSMakePoint(NSMidX(s) - WIDTH / 2, NSMinY(s) + 24)];
     }

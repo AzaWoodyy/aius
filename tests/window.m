@@ -5,7 +5,7 @@
 #include "settings.m"
 static int bad; static void ck(const char*n,bool ok){printf("%s %s\n",ok?"ok  ":"FAIL",n);bad+=!ok;}
 static NSString *dir; static NSMutableArray *ev;
-float audio_loudness(void){return -30;}
+float audio_loudness(void){return -30;}void mac_overlay(uint32_t next);
 void post(uint32_t k,uint64_t i){[ev addObject:@[@(k),@(i)]];}
 void note(NSString*s){printf("     log: %s\n",s.UTF8String);}
 NSString*data_path(NSString*n){return [dir stringByAppendingPathComponent:n];}
@@ -173,6 +173,11 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
   ck("overlay picks upper display when mouse sits on its top edge maxY",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(500,2340))==2);
   ck("overlay keeps primary display when mouse sits on its top edge maxY",overlay_pick_screen(sc,3,false,CGRectZero,NSMakePoint(500,900))==0);
   ck("overlay falls back to mouse display when AX window is offscreen",overlay_pick_screen(sc,3,true,CGRectMake(9000,9000,400,400),NSMakePoint(500,1200))==2);}
+ // Once ordered out, macOS drops the pill from every full screen space as soon as one closes, and showing it again does not bring it back.
+ {NSWindow*P=nil;for(NSWindow*w in NSApp.windows)if(w.level==NSStatusWindowLevel&&w.frame.size.width==152)P=w;
+  mac_overlay(1);run(.1);ck("the pill shows",P.visible&&P.alphaValue==1);NSPoint at=P.frame.origin;
+  mac_overlay(0);run(.4);ck("a hidden pill is clear but stays in its spaces",P.visible&&P.alphaValue==0&&P.ignoresMouseEvents);
+  [P setFrameOrigin:NSZeroPoint];mac_overlay(2);run(.1);ck("a pill that comes back cleaning is placed again",NSEqualPoints(P.frame.origin,at));mac_overlay(0);run(.4);}
  {ck("caret classifies AXSearchField as Search even in Code app",caret_classify_app(@"dev.zed.Zed",@"AXSearchField")==CARET_SEARCH);
   ck("caret classifies Raycast and Spotlight as Search",caret_classify_app(@"com.raycast.macos",nil)==CARET_SEARCH&&caret_classify_app(@"com.apple.Spotlight",nil)==CARET_SEARCH);
   ck("caret classifies Warp and Terminal as Terminal",caret_classify_app(@"dev.warp.Warp-Stable",nil)==CARET_TERMINAL&&caret_classify_app(@"com.apple.Terminal",nil)==CARET_TERMINAL);
