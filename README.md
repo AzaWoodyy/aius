@@ -12,6 +12,59 @@ Hold ⌃⌥, speak, release: your words are pasted right at the caret in the app
 
 ![Settings and custom dictionary](docs/reglages.png)
 
+## Quick start
+
+You need an **Apple Silicon Mac** with **macOS 15 or later**, and about 600 MB of free space.
+
+**1. Install the app and its speech model.** Paste this in Terminal. The model is a 528 MB download, so it can take a few minutes:
+
+```sh
+curl -fL https://github.com/AzaWoodyy/aius/releases/latest/download/Aius.zip -o /tmp/Aius.zip &&
+ditto -xk /tmp/Aius.zip /Applications &&
+mkdir -p -m 700 ~/Library/Application\ Support/Aius &&
+curl -fL https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf -o /tmp/aius-model.gguf &&
+mv /tmp/aius-model.gguf ~/Library/Application\ Support/Aius/model.gguf &&
+open /Applications/Aius.app
+```
+
+**2. Give the two permissions.** The Welcome window opens by itself. Click **Autoriser** next to each one:
+
+- **Micro** (Microphone), to hear you.
+- **Accessibilité** (Accessibility), for the shortcut and to paste the text. macOS opens System Settings: turn **Aius** on there.
+
+When the three rows show **Autorisé**, **Autorisé** and **Prêt**, you are done.
+
+**3. Dictate.** Click in any text field, hold <kbd>⌃</kbd><kbd>⌥</kbd>, speak, and release. The text appears at the caret. You can try it first in the box at the bottom of the Welcome window.
+
+Aius has no Dock icon: it lives in the menu bar, where you find **Réglages** (settings).
+
+**Optional: cleaner text.** Without a key, Aius pastes exactly what it heard, and nothing leaves your Mac. To remove the "um"s and self-corrections, open **Réglages → Nettoyage** and paste a [Cerebras](https://cloud.cerebras.ai/) or [Groq](https://console.groq.com/) API key. If the author gave you an **Accès Aius** key, paste it there instead.
+
+### If something does not work
+
+| What you see | What to do |
+|---|---|
+| macOS refuses to open the app | You downloaded it with a browser. Allow it in System Settings → Privacy & Security, or use the command above. The app is signed ad hoc and not notarized by Apple. |
+| The model row does not say **Prêt** | The file must be named `model.gguf`, in `~/Library/Application Support/Aius/`. Aius loads it by itself once it is there. |
+| Text is copied but not pasted | Turn Aius on in System Settings → Privacy & Security → Accessibility. After an update, run the two `tccutil` commands below first. |
+
+### Update
+
+Quit Aius from the menu bar, then run this. The model and your settings stay in place:
+
+```sh
+curl -fL https://github.com/AzaWoodyy/aius/releases/latest/download/Aius.zip -o /tmp/Aius.zip &&
+ditto -xk /tmp/Aius.zip /Applications &&
+open /Applications/Aius.app
+```
+
+If macOS stops pasting, reset the permission and give it again:
+
+```sh
+tccutil reset Accessibility local.aius
+tccutil reset PostEvent local.aius
+```
+
 ## Why Aius
 
 - **Instant and quiet at rest:** `74.8 MB` memory footprint after launch (`−25%` vs `99.5 MB` earlier build; ~160 MB after prolonged dictation sessions), `0.0%` idle CPU with `0 Hz` wakeups, and a pre-prepared Direct HAL audio path that brings cold microphone start down from a `98 ms` median (`n=57`) to **`45 ms` median (`42–53 ms`)** while keeping macOS's orange mic indicator off at rest.
@@ -45,35 +98,10 @@ Measured on an Apple M4 (16 GB, macOS 27.2) with `cohere-transcribe-2.0-nano-Q8_
 Aius has **zero telemetry** and never sends audio off your Mac.
 
 - **Local speech:** microphone capture, resampling, VAD, and transcription all stay on-device. Audio chunks are `mmap`-allocated on demand and returned to macOS via `madvise(MADV_FREE_REUSABLE)` 3 s after dictation ends.
-- **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). With an invited Aius key, the same text goes through `aius.enzoneault.dev`, which forwards it to Cerebras or Groq and never stores or logs it. To answer sooner, Aius sends the text at each pause in your speech, before you stop: a dictation you then cancel with Escape may already have been sent. While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot (for the Aius relay, a `GET /models` with the key, over HTTP/2). Turn cleanup off in the menu bar or settings for 100% offline interactive dictation (note: the CLI WAV replay mode uses any saved Keychain provider key regardless of the menu toggle).
+- **Optional cloud cleanup:** when cleanup is turned on in **Nettoyage**, Aius sends only the transcribed text and up to 10 matching dictionary entries over HTTPS/HTTP3 to `api.cerebras.ai` (and `api.groq.com` if configured as backup). With an invited Aius key, the same text goes through `aius.enzoneault.dev`, which forwards it to Cerebras and never stores or logs it. To answer sooner, Aius sends the text at each pause in your speech, before you stop: a dictation you then cancel with Escape may already have been sent. While you record, it also sends empty `HEAD /models` warm-up requests to keep TLS/HTTP3 connections hot (for the Aius relay, a `GET /models` with the key, over HTTP/2). Turn cleanup off in the menu bar or settings for 100% offline interactive dictation (note: the CLI WAV replay mode uses any saved Keychain provider key regardless of the menu toggle).
 - **Password fields excluded:** when macOS Secure Input is active or the focused control is a password field, Aius skips both cloud cleanup and local history.
 - **Local history & logs:** dictations are stored in plaintext in `~/Library/Application Support/Aius/history.jsonl` (`0600` inside a `0700` folder) until you clear or delete them in **Historique**. Timing logs go to `~/Library/Logs/Aius/aius.log` (`0600`) and never contain dictated text.
 - **API keys:** keys are stored in the macOS login Keychain under service `dictation-relay` via `/usr/bin/security`. This avoids password prompts after local rebuilds; the trade-off is that another process running under your user account can also query `/usr/bin/security` for that item without prompting.
-
-## Install
-
-Needs an **Apple Silicon Mac** running **macOS 15 or later**.
-
-```sh
-curl -fL https://github.com/AzaWoodyy/aius/releases/latest/download/Aius.zip -o /tmp/Aius.zip
-ditto -xk /tmp/Aius.zip /Applications
-open /Applications/Aius.app
-```
-
-Then download the speech model (`Q8_0`, ~528 MB) from [handy-computer/cohere-transcribe-2.0-nano-gguf](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) and save it as:
-
-```sh
-~/Library/Application Support/Aius/model.gguf
-```
-
-The Welcome window walks you through the model folder and permissions (**Microphone** and **Accessibility**). The app is signed ad hoc and not notarized by Apple: with the `curl` command above it opens directly; if downloaded in a browser, allow it in System Settings → Privacy & Security.
-
-To update a downloaded copy, quit Aius, re-run the three install commands above, then reset Accessibility if macOS stops pasting:
-
-```sh
-tccutil reset Accessibility local.aius
-tccutil reset PostEvent local.aius
-```
 
 ## Build it yourself
 
@@ -112,14 +140,12 @@ Aius asks for **Microphone** (to listen) and **Accessibility** (to observe the g
 
 By default `./make.sh` signs ad hoc (`codesign --sign -`). Because macOS ties Accessibility permissions to a binary's code signature, an ad-hoc build may require re-granting permission after rebuilds. To keep permissions stable across rebuilds, place a local self-signed code-signing keychain in `.signing/t.keychain-db` and certificate in `.signing/c.pem` (gitignored); `./make.sh` picks it up automatically.
 
-For optional cloud cleanup, open **Réglages → Nettoyage** from the menu bar icon and paste a [Cerebras](https://cloud.cerebras.ai/) and/or [Groq](https://console.groq.com/) API key. The **Accès Aius** key is for people invited to the author's private relay.
-
 ## Develop & test
 
 ```sh
 blood check                # typecheck Blood sources
 blood test                 # 31 unit tests (clean, cut, fit, names, press, race)
-./tests/states.sh          # 44 state-machine & shortcut scenarios (no vendor/lib needed)
+./tests/states.sh          # 52 state-machine & shortcut scenarios (no vendor/lib needed)
 ./tests/window.sh          # AppKit UI, overlay, caret & shortcut tests (ASan + UBSan)
 ```
 
