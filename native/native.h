@@ -58,6 +58,13 @@ bool model_is_loading(void);
 void model_retry_load(void);
 /// File size of model.gguf in bytes, or 0 if absent.
 uint64_t model_file_bytes(void);
+/// Downloads model.gguf, checks it, puts it in place and loads it. Main thread only, like the next three.
+enum { MODEL_MB = 527 };
+void model_download_start(void);
+void model_download_cancel(void);
+bool model_downloading(void);
+/// How far the download is, or why the last one failed, or nil.
+NSString *model_download_status(void);
 /// Last cleanup provider result (`ok`, `status`, `ms`, `seen`), or nil if never called.
 NSDictionary<NSString *, NSNumber *> *provider_health(NSString *service);
 /// Available CoreAudio input devices (`uid`, `name`, `bt`).

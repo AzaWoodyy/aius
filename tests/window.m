@@ -18,6 +18,11 @@ bool model_is_ready(void){return mod_ok;}
 bool model_is_loading(void){return mod_loading;}
 void model_retry_load(void){}
 uint64_t model_file_bytes(void){return mod_bytes;}
+static bool dl; static NSString*dl_said;
+void model_download_start(void){dl=true;dl_said=@"12 Mo sur 527";settings_refresh();}
+void model_download_cancel(void){dl=false;dl_said=nil;settings_refresh();}
+bool model_downloading(void){return dl;}
+NSString*model_download_status(void){return dl_said;}
 static int cerebras_ms=218;
 NSDictionary<NSString*,NSNumber*>*provider_health(NSString*s){return [s isEqual:@"cerebras"]?@{@"ok":@YES,@"status":@200,@"ms":@(cerebras_ms),@"seen":@YES}:nil;}
 static NSString*pref_mic=@"";
@@ -188,6 +193,13 @@ int main(int c,char**v){@autoreleasepool{setvbuf(stdout,NULL,_IONBF,0);out=v[1];
  welcome_open();NSWindow*WW=[welcome valueForKey:@"window"];run(.2);
  {NSView*v=WW.contentView.superview;NSBitmapImageRep*b=[v bitmapImageRepForCachingDisplayInRect:v.bounds];[v cacheDisplayInRect:v.bounds toBitmapImageRep:b];[[b representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[NSString stringWithFormat:@"%s/bienvenue.png",out] atomically:YES];}
  ck("welcome window renders title, prereqs, and sandbox",WW!=nil&&[WW.title isEqual:@"Bienvenue dans Aius"]);
+ // The model row downloads the model, shows how far it is, and can be cancelled.
+ {NSWindow*was=W;W=WW;mod_ok=false;mod_bytes=0;[(id)welcome rebuild];shot("bienvenue-modele");
+  [btn(@"Télécharger") performClick:nil];ck("welcome downloads the model and shows progress",dl&&says(@"12 Mo sur 527")&&btn(@"Annuler"));shot("bienvenue-telecharge");
+  dl_said=@"40 Mo sur 527";run(1.3);ck("progress moves",says(@"40 Mo sur 527"));
+  [btn(@"Annuler") performClick:nil];ck("the download can be cancelled",!dl&&btn(@"Télécharger"));
+  dl_said=@"Pas de connexion · réessaie";[(id)welcome rebuild];ck("a failure is shown with the button",says(@"Pas de connexion")&&btn(@"Télécharger"));
+  dl_said=nil;mod_ok=true;mod_bytes=503000000ULL;[(id)welcome rebuild];W=was;}
  // S15: settings_refresh updates missing model status even during shortcut recording without cancelling it.
  {Knob*ch2=btn(@"Changer le raccourci");[ch2 performClick:nil];
   mod_ok=false;mod_bytes=128;settings_refresh();
