@@ -1,6 +1,6 @@
 Package {
     name: "aius"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "aius.main"
     ffi: Ffi {
         symbols: ["mac_*"]
